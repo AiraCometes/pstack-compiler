@@ -805,6 +805,31 @@ describe("runPlaybook runtime boundaries and gates", () => {
     expect(readFileSync(dirtyPath, "utf8")).toBe("before\n");
   });
 
+  test("boundary revert restores a pre-existing dirty file deleted by the harness", async () => {
+    const repo = createRepo();
+    const trackedPath = path.join(repo, "tracked.txt");
+    writeFileSync(trackedPath, "dirty-before\n", "utf8");
+    expect(runGit(repo, ["status", "--porcelain"])).toBe("M tracked.txt");
+    const playbook = makePlaybook("deleted-dirty-lock", [
+      makeStep({ id: "inspect", kind: "read_only", harnessRole: "investigator" }),
+    ]);
+    const result = await runPlaybook({
+      playbook,
+      task: "inspect",
+      cwd: repo,
+      dispatchers: {
+        investigator: () => {
+          rmSync(trackedPath, { recursive: true, force: true });
+          return envelopeJson("PASS");
+        },
+      },
+    });
+    expect(result.ok).toBe(false);
+    expect(result.error?.code).toBe("GATE_REJECTED");
+    expect(readFileSync(trackedPath, "utf8")).toBe("dirty-before\n");
+    expect(runGit(repo, ["status", "--porcelain"])).toBe("M tracked.txt");
+  });
+
   test("boundary revert restores pre-existing staged index state", async () => {
     const repo = createRepo();
     writeFileSync(path.join(repo, "tracked.txt"), "staged\n", "utf8");

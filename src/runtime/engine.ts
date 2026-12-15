@@ -625,11 +625,20 @@ function writeFileWithinRoot(cwd: string, relativePath: string, content: Buffer)
   if (resolved === null) {
     return;
   }
+  let stats: ReturnType<typeof lstatSync> | null = null;
   try {
-    const stats = lstatSync(resolved.target);
-    if (stats.isSymbolicLink() || stats.isDirectory() || stats.isFile()) {
+    stats = lstatSync(resolved.target);
+  } catch {
+    stats = null;
+  }
+  if (stats !== null) {
+    try {
       rmSync(resolved.target, { recursive: stats.isDirectory(), force: true });
+    } catch {
+      return;
     }
+  }
+  try {
     writeFileSync(resolved.target, content);
   } catch {
     return;
