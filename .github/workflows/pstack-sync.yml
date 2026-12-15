@@ -99,7 +99,7 @@ jobs:
           git checkout -B "$BRANCH"
           git commit -m "chore(pstack): sync compiled workflows"
           git push --force origin "$BRANCH"
-          EXISTING_PR="$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number')"
+          EXISTING_PR="$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')"
           if [ -z "$EXISTING_PR" ]; then
             gh pr create \
               --base "${{ github.event.repository.default_branch }}" \
