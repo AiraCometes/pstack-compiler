@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       upstream_repo:
-        description: GitHub repository containing the upstream pstack
+        description: GitHub repository containing the upstream t3-pstack
         required: false
         default: ""
       upstream_ref:
@@ -31,9 +31,9 @@ jobs:
   sync:
     runs-on: ubuntu-latest
     env:
-      UPSTREAM_REPO: ${{ inputs.upstream_repo || vars.PSTACK_UPSTREAM_REPO || 'cursor/plugins' }}
+      UPSTREAM_REPO: ${{ inputs.upstream_repo || vars.PSTACK_UPSTREAM_REPO || 'chhoumann/t3-pstack' }}
       UPSTREAM_REF: ${{ inputs.upstream_ref || vars.PSTACK_UPSTREAM_REF || 'main' }}
-      UPSTREAM_SUBDIR: ${{ inputs.upstream_subdir || vars.PSTACK_UPSTREAM_SUBDIR || '' }}
+      UPSTREAM_SUBDIR: ${{ inputs.upstream_subdir || vars.PSTACK_UPSTREAM_SUBDIR || 'plugins/pstack' }}
       OUTPUT_DIR: ${{ vars.PSTACK_OUTPUT_DIR || 'generated-workflows' }}
       PSTACK_EXTRACTOR: ${{ secrets.PSTACK_EXTRACTOR || '' }}
     steps:
@@ -62,8 +62,12 @@ jobs:
         shell: bash
         run: |
           UPSTREAM_DIR="upstream"
-          if [ -n "${UPSTREAM_SUBDIR}" ]; then
+          if [ -n "${UPSTREAM_SUBDIR}" ] && [ -d "upstream/${UPSTREAM_SUBDIR}/skills" ]; then
             UPSTREAM_DIR="upstream/${UPSTREAM_SUBDIR}"
+          elif [ -d "upstream/plugins/pstack/skills" ]; then
+            UPSTREAM_DIR="upstream/plugins/pstack"
+          elif [ -d "upstream/plugin/skills" ] && [ ! -d "upstream/skills" ]; then
+            UPSTREAM_DIR="upstream/plugin"
           elif [ -d "upstream/pstack/skills" ] && [ ! -d "upstream/skills" ]; then
             UPSTREAM_DIR="upstream/pstack"
           fi
@@ -95,7 +99,7 @@ jobs:
           git checkout -B "$BRANCH"
           git commit -m "chore(pstack): sync compiled workflows"
           git push --force origin "$BRANCH"
-          EXISTING_PR="$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number')"
+          EXISTING_PR="$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')"
           if [ -z "$EXISTING_PR" ]; then
             gh pr create \
               --base "${{ github.event.repository.default_branch }}" \
