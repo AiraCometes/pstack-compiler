@@ -117,6 +117,37 @@ function makePlaybook(id: string, steps: CompiledStep[]): CompiledPlaybook {
   };
 }
 
+function effectToken(marker: unknown): Generator<unknown, unknown, unknown> {
+  return (function* () {
+    return yield marker;
+  })();
+}
+
+async function driveGenerator(
+  generator: Generator<unknown, unknown, unknown>,
+  resolve: (marker: unknown) => unknown | Promise<unknown>,
+): Promise<unknown> {
+  let input: unknown = undefined;
+  for (;;) {
+    const next = generator.next(input);
+    if (next.done) {
+      return next.value;
+    }
+    input = await resolve(next.value);
+  }
+}
+
+function isRecordValue(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+interface NativeMarker {
+  kind: "agent" | "ask" | "tryPromise";
+  name?: string;
+  options?: Record<string, unknown>;
+  promiseOptions?: { try?: () => Promise<unknown> };
+}
+
 async function withPatchedGlobals<T>(
   patch: Record<string, unknown>,
   action: () => Promise<T> | T,
@@ -966,6 +997,177 @@ describe("runPlaybook runtime boundaries and gates", () => {
     );
     expect(result.ok).toBe(true);
     expect(result.trace[0]?.summary).toBe("env ok");
+  });
+
+  test("T3-native workflow uses T3 agent and ask from the UI runtime", async () => {
+    const repo = createRepo();
+    const calls: NativeMarker[] = [];
+    const playbook = makePlaybook("native-ui", [
+      makeStep({
+        id: "inspect",
+        kind: "read_only",
+        harnessRole: "investigator",
+        nextOnPass: "verify",
+        linkedPrinciples: [
+          {
+            id: "principle-native",
+            sourcePath: "skills/principle-native/SKILL.md",
+            sha256: "native-sha",
+            content: "NATIVE PRINCIPLE CONTENT",
+          },
+        ],
+      }),
+      makeStep({
+        id: "verify",
+        kind: "shell_verify",
+        harnessRole: "verifier",
+        nextOnPass: "approve",
+        shellGate: { expectExit: "zero", commandField: "proof", timeoutMs: 5000 },
+      }),
+      makeStep({ id: "approve", kind: "human_gate", harnessRole: "verifier" }),
+    ]);
+
+    const result = await withPatchedGlobals(
+      {
+        T3: {
+          workflow: (name: unknown, options: unknown, body: unknown) => ({ name, options, body }),
+          agent: Object.assign(
+            (name: string, options: Record<string, unknown>) => {
+              calls.push({ kind: "agent", name, options });
+              return effectToken({ kind: "agent", name, options });
+            },
+            {
+              try: (name: string, options: Record<string, unknown>) => {
+                calls.push({ kind: "agent", name, options });
+                return effectToken({ kind: "agent", name, options });
+              },
+            },
+          ),
+          ask: (name: string, options: Record<string, unknown>) => {
+            calls.push({ kind: "ask", name, options });
+            return effectToken({ kind: "ask", name, options });
+          },
+        },
+        Schema: {
+          String: "String",
+          optional: (schema: unknown) => ({ optional: schema }),
+          Struct: (fields: Record<string, unknown>) => ({ struct: fields }),
+        },
+        Effect: {
+          fn: (body: unknown) => body,
+          tryPromise: (options: unknown) => {
+            calls.push({ kind: "tryPromise", promiseOptions: options as { try?: () => Promise<unknown> } });
+            return effectToken({ kind: "tryPromise", promiseOptions: options as { try?: () => Promise<unknown> } });
+          },
+          fail: (error: unknown) => error,
+        },
+      },
+      async () => {
+        const definition = bindToT3Workflow(playbook) as {
+          body: (input: unknown) => Generator<unknown, unknown, unknown>;
+        };
+        const generator = definition.body({ task: "native task", project: repo });
+        return (await driveGenerator(generator, async (marker) => {
+          if (!isRecordValue(marker)) {
+            throw new Error("unexpected native marker");
+          }
+          const nativeMarker = marker as unknown as NativeMarker;
+          if (nativeMarker.kind === "agent") {
+            const name = nativeMarker.name ?? "";
+            if (name.startsWith("agent:inspect")) {
+              return {
+                outcome: "done",
+                value: envelopeJson("PASS", { summary: "native inspect pass" }),
+              };
+            }
+            if (name.startsWith("agent:verify")) {
+              return {
+                outcome: "done",
+                value: passWithCommand("proof", "exit 0"),
+              };
+            }
+            throw new Error(`unexpected agent step ${name}`);
+          }
+          if (nativeMarker.kind === "ask") {
+            return { choice: "approve", reason: "native approval" };
+          }
+          if (nativeMarker.kind === "tryPromise") {
+            const thunk = nativeMarker.promiseOptions?.try;
+            if (thunk === undefined) {
+              throw new Error("missing tryPromise thunk");
+            }
+            return await thunk();
+          }
+          throw new Error(`unexpected marker kind ${nativeMarker.kind}`);
+        })) as RunPlaybookResult;
+      },
+    );
+
+    expect(result.ok).toBe(true);
+    expect(result.trace.map((entry) => entry.status)).toEqual(["PASS", "PASS", "PASS"]);
+    expect(result.trace[1]?.shellExitCode).toBe(0);
+    const agentCalls = calls.filter((call) => call.kind === "agent");
+    const askCalls = calls.filter((call) => call.kind === "ask");
+    expect(agentCalls).toHaveLength(2);
+    expect(askCalls).toHaveLength(1);
+    expect(agentCalls[0]?.options?.project).toBe(repo);
+    expect(String(agentCalls[0]?.options?.brief)).toContain("native task");
+    expect(String(agentCalls[0]?.options?.brief)).toContain("NATIVE PRINCIPLE CONTENT");
+    expect(String(agentCalls[1]?.options?.brief)).toContain("artifacts.proof");
+    expect(askCalls[0]?.options?.choices).toEqual(["approve", "reject"]);
+  });
+
+  test("T3-native workflow still enforces read_only boundary reverts", async () => {
+    const repo = createRepo();
+    const trackedPath = path.join(repo, "tracked.txt");
+    const playbook = makePlaybook("native-boundary", [
+      makeStep({ id: "inspect", kind: "read_only", harnessRole: "investigator" }),
+    ]);
+    const result = await withPatchedGlobals(
+      {
+        T3: {
+          workflow: (name: unknown, options: unknown, body: unknown) => ({ name, options, body }),
+          agent: Object.assign(
+            (name: string, options: Record<string, unknown>) =>
+              effectToken({ kind: "agent", name, options }),
+            {
+              try: (name: string, options: Record<string, unknown>) =>
+                effectToken({ kind: "agent", name, options }),
+            },
+          ),
+          ask: (name: string, options: Record<string, unknown>) =>
+            effectToken({ kind: "ask", name, options }),
+        },
+        Schema: {
+          String: "String",
+          optional: (schema: unknown) => ({ optional: schema }),
+          Struct: (fields: Record<string, unknown>) => ({ struct: fields }),
+        },
+        Effect: {
+          fn: (body: unknown) => body,
+          tryPromise: (options: unknown) =>
+            effectToken({ kind: "tryPromise", promiseOptions: options }),
+          fail: (error: unknown) => error,
+        },
+      },
+      async () => {
+        const definition = bindToT3Workflow(playbook) as {
+          body: (input: unknown) => Generator<unknown, unknown, unknown>;
+        };
+        const generator = definition.body({ task: "native boundary", project: repo });
+        return (await driveGenerator(generator, (marker) => {
+          if (!isRecordValue(marker) || marker.kind !== "agent") {
+            throw new Error("unexpected marker");
+          }
+          writeFileSync(trackedPath, "native hacked\n", "utf8");
+          return { outcome: "done", value: envelopeJson("PASS") };
+        })) as RunPlaybookResult;
+      },
+    );
+    expect(result.ok).toBe(false);
+    expect(result.error?.code).toBe("GATE_REJECTED");
+    expect(result.trace[0]?.status).toBe("GATE_REJECTED");
+    expect(readFileSync(trackedPath, "utf8")).toBe("base\n");
   });
 
   test("bound execute forwards maxTotalTransitions and onTrace hooks", async () => {

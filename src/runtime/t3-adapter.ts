@@ -1,14 +1,32 @@
-import { HARNESS_ROLE_VALUES, type HarnessRole } from "../ir/schema.ts";
-import type { CompiledPlaybook } from "../codegen/emit.ts";
+import path from "node:path";
 import {
+  HARNESS_ROLE_VALUES,
+  isSafeIdentifier,
+  type HarnessRole,
+  type StepEnvelope,
+} from "../ir/schema.ts";
+import type { CompiledPlaybook, CompiledStep } from "../codegen/emit.ts";
+import {
+  RESPONSE_CONTRACT,
+  captureBoundarySnapshot,
   createCliDispatcher,
+  evaluateShellGateResult,
+  finishBoundaryStep,
+  persistStepArtifact,
+  prepareShellGateCommand,
   runPlaybook,
+  runShellCommand,
+  validateStepResponse,
+  type BoundarySnapshot,
   type HarnessDispatcher,
   type HarnessRequest,
   type HarnessResponse,
   type RoleDispatchers,
   type RunPlaybookOptions,
   type RunPlaybookResult,
+  type RuntimeFailure,
+  type ShellCommandResult,
+  type TraceEntry,
 } from "./engine.ts";
 
 export type { CompiledPlaybook } from "../codegen/emit.ts";
@@ -35,6 +53,9 @@ export interface T3FormatCapabilities {
   hasSchemaStruct: boolean;
   hasSchemaString: boolean;
   hasSchemaOptional: boolean;
+  hasAgent: boolean;
+  hasAgentTry: boolean;
+  hasAsk: boolean;
 }
 
 export interface T3BindContext {
@@ -58,6 +79,7 @@ export interface T3AdapterHooks {
   bindWorkflow?: T3WorkflowBinder | undefined;
   dispatchers?: RoleDispatchers | undefined;
   commands?: Partial<Record<HarnessRole, string>> | undefined;
+  roleModels?: Partial<Record<HarnessRole, unknown>> | undefined;
   cwd?: string | undefined;
   env?: Record<string, string> | undefined;
   timeoutMs?: number | undefined;
@@ -84,9 +106,15 @@ export interface BoundPstackWorkflow {
   execute(options?: Partial<RunPlaybookOptions>): Promise<RunPlaybookResult>;
 }
 
+type T3AgentFunction = ((name: string, options: Record<string, unknown>) => unknown) & {
+  try?: (name: string, options: Record<string, unknown>) => unknown;
+};
+
 interface T3RuntimeGlobal {
   workflow?: (...args: unknown[]) => unknown;
   defineWorkflow?: (...args: unknown[]) => unknown;
+  agent?: T3AgentFunction;
+  ask?: (name: string, options: Record<string, unknown>) => unknown;
   Schema?: unknown;
   Effect?: unknown;
 }
@@ -176,6 +204,9 @@ export function probeT3FormatCapabilities(): T3FormatCapabilities {
     hasSchemaStruct: typeof schema?.Struct === "function",
     hasSchemaString: schema?.String !== undefined,
     hasSchemaOptional: typeof schema?.optional === "function",
+    hasAgent: typeof t3?.agent === "function",
+    hasAgentTry: typeof t3?.agent?.try === "function",
+    hasAsk: typeof t3?.ask === "function",
   };
 }
 
@@ -287,6 +318,481 @@ async function runBoundPlaybook(
   });
 }
 
+function* yieldEffect<T>(effect: unknown): Generator<unknown, T, unknown> {
+  return (yield* effect as unknown as Iterable<unknown, T, unknown>) as T;
+}
+
+function nativeResponseToHarnessResponse(value: unknown): HarnessResponse {
+  if (typeof value === "string") {
+    return value;
+  }
+  if (isRecord(value)) {
+    return value as unknown as HarnessResponse;
+  }
+  return String(value ?? "");
+}
+
+function formatAgentBrief(request: HarnessRequest): string {
+  const principles =
+    request.principles.length === 0
+      ? "(none)"
+      : request.principles
+          .map(
+            (principle) =>
+              `### ${principle.id} (${principle.sourcePath})\n\n${principle.content}`,
+          )
+          .join("\n\n");
+  const previous =
+    request.previousArtifact === null
+      ? "(none)"
+      : JSON.stringify(request.previousArtifact, null, 2);
+  const shellGateLine =
+    request.shellGate === undefined
+      ? ""
+      : `\n\nShell gate: return artifacts.${request.shellGate.commandField} containing a shell command that exits with ${request.shellGate.expectExit === "zero" ? "zero" : "non-zero"}.`;
+  return [
+    `You are acting as the ${request.role} for pstack playbook "${request.playbookId}", step "${request.stepId}" (${request.title}).`,
+    `Task:\n${request.task}`,
+    `Instructions:\n${request.instructions}`,
+    `Required principles (statically linked):\n${principles}`,
+    `Previous artifact:\n${previous}`,
+    `Last gate rejection:\n${request.lastGateRejection ?? "(none)"}`,
+    `Artifact path:\n${request.artifactPath}`,
+    "If the instructions reference t3-pstack skills (for example poteto-mode, architect, arena, interrogate, unslop), use the installed skills as written.",
+    `${request.responseContract}${shellGateLine}`,
+  ].join("\n\n");
+}
+
+function createNativeWorkflowBody(
+  playbook: CompiledPlaybook,
+  hooks: T3AdapterHooks,
+  bindOptions: BindToT3WorkflowOptions | undefined,
+  t3: T3RuntimeGlobal,
+  effectRuntime: EffectRuntimeGlobal,
+): unknown {
+  const agentFn = t3.agent;
+  const askFn = t3.ask;
+  if (
+    typeof agentFn !== "function" ||
+    typeof askFn !== "function" ||
+    effectRuntime.fn === undefined ||
+    (effectRuntime.tryPromise === undefined && effectRuntime.promise === undefined)
+  ) {
+    return undefined;
+  }
+
+  const generator = function* (payload: unknown): Generator<unknown, unknown, unknown> {
+    const payloadRecord = isRecord(payload) ? payload : {};
+    const task = typeof payloadRecord.task === "string" ? payloadRecord.task : "";
+    const projectOption =
+      typeof payloadRecord.project === "string"
+        ? payloadRecord.project
+        : typeof payloadRecord.cwd === "string"
+          ? payloadRecord.cwd
+          : typeof payloadRecord.workspace === "string"
+            ? payloadRecord.workspace
+            : undefined;
+    const cwdCandidate =
+      typeof payloadRecord.cwd === "string"
+        ? payloadRecord.cwd
+        : typeof payloadRecord.workspace === "string"
+          ? payloadRecord.workspace
+          : projectOption !== undefined && path.isAbsolute(projectOption)
+            ? projectOption
+            : (bindOptions?.cwd ?? hooks.cwd);
+    if (cwdCandidate === undefined) {
+      const invalidResult: RunPlaybookResult = {
+        ok: false,
+        status: "failed",
+        playbookId: playbook.id,
+        finalStepId: null,
+        transitions: 0,
+        trace: [],
+        artifacts: {},
+        error: {
+          code: "INVALID_PLAYBOOK",
+          message: `workflow ${playbook.id} requires a filesystem cwd in its payload (or an absolute project path)`,
+        },
+        startedAt: new Date().toISOString(),
+        finishedAt: new Date().toISOString(),
+      };
+      return invalidResult;
+    }
+    const cwd = path.resolve(cwdCandidate);
+    const project = projectOption ?? cwd;
+    const startedAt = new Date().toISOString();
+    const trace: TraceEntry[] = [];
+    const artifacts: Record<string, StepEnvelope> = {};
+    const attemptsByStep = new Map<string, number>();
+    const stepById = new Map<string, CompiledStep>();
+    for (const step of playbook.steps) {
+      if (!stepById.has(step.id)) {
+        stepById.set(step.id, step);
+      }
+    }
+
+    let transitions = 0;
+    let currentStepId: string | null = playbook.entryStepId;
+    let previousArtifact: StepEnvelope | null = null;
+    let previousArtifactPath: string | null = null;
+    let lastGateRejection: string | null = null;
+    let lastStepId: string | null = null;
+
+    const finish = (failure?: RuntimeFailure): RunPlaybookResult => {
+      const result: RunPlaybookResult = {
+        ok: failure === undefined,
+        status: failure === undefined ? "passed" : "failed",
+        playbookId: playbook.id,
+        finalStepId: lastStepId,
+        transitions,
+        trace,
+        artifacts,
+        startedAt,
+        finishedAt: new Date().toISOString(),
+      };
+      if (failure !== undefined) {
+        result.error = failure;
+      }
+      return result;
+    };
+
+    if (!isSafeIdentifier(playbook.id)) {
+      return finish({
+        code: "INVALID_PLAYBOOK",
+        message: `playbook id ${JSON.stringify(playbook.id)} is not path-safe`,
+      });
+    }
+    for (const step of playbook.steps) {
+      if (!isSafeIdentifier(step.id)) {
+        return finish({
+          code: "INVALID_PLAYBOOK",
+          message: `step id ${JSON.stringify(step.id)} in playbook ${playbook.id} is not path-safe`,
+          stepId: step.id,
+        });
+      }
+    }
+    if (stepById.size === 0) {
+      return finish({
+        code: "INVALID_PLAYBOOK",
+        message: `playbook ${playbook.id} has no steps`,
+        stepId: playbook.entryStepId,
+      });
+    }
+
+    for (;;) {
+      if (currentStepId === null) {
+        return finish();
+      }
+      const step = stepById.get(currentStepId);
+      if (step === undefined) {
+        return finish({
+          code: "INVALID_TRANSITION",
+          message: `step ${currentStepId} does not exist in playbook ${playbook.id}`,
+          stepId: currentStepId,
+        });
+      }
+      if (transitions >= (hooks.maxTotalTransitions ?? 256)) {
+        return finish({
+          code: "MAX_TRANSITIONS_EXCEEDED",
+          message: `playbook ${playbook.id} exceeded maxTotalTransitions=${hooks.maxTotalTransitions ?? 256}`,
+          stepId: step.id,
+          ...(lastGateRejection === null ? {} : { gateRejection: lastGateRejection }),
+        });
+      }
+      const usedAttempts = attemptsByStep.get(step.id) ?? 0;
+      if (usedAttempts >= step.maxRetries + 1) {
+        return finish({
+          code: "MAX_RETRIES_EXCEEDED",
+          message: `step ${step.id} exceeded maxRetries=${step.maxRetries}`,
+          stepId: step.id,
+          ...(lastGateRejection === null ? {} : { gateRejection: lastGateRejection }),
+        });
+      }
+      attemptsByStep.set(step.id, usedAttempts + 1);
+      const attempt = usedAttempts + 1;
+      transitions += 1;
+      lastStepId = step.id;
+
+      const statePath = path.join(cwd, ".pstack-state", playbook.id, `${step.id}.json`);
+      const request: HarnessRequest = {
+        role: step.harnessRole,
+        playbookId: playbook.id,
+        stepId: step.id,
+        kind: step.kind,
+        title: step.title,
+        instructions: step.instructions,
+        task,
+        cwd,
+        attempt,
+        previousArtifact,
+        previousArtifactPath,
+        lastGateRejection,
+        principles: step.linkedPrinciples.map((principle) => ({ ...principle })),
+        artifactPath: statePath,
+        responseContract: RESPONSE_CONTRACT,
+      };
+      if (step.shellGate !== undefined) {
+        request.shellGate = step.shellGate;
+      }
+
+      const started = new Date().toISOString();
+      const requiresBoundaryLock = step.kind === "read_only" || step.kind === "cross_review";
+      let boundaryBefore: BoundarySnapshot | null = null;
+      let boundarySetupError: string | null = null;
+      if (requiresBoundaryLock) {
+        const snapshot = captureBoundarySnapshot(cwd);
+        if (snapshot.ok) {
+          boundaryBefore = snapshot.snapshot;
+        } else {
+          boundarySetupError = snapshot.error;
+        }
+      }
+
+      let gateRejection: string | null = null;
+      let envelope: StepEnvelope | null = null;
+      let shellExitCode: number | null | undefined = undefined;
+
+      if (boundarySetupError !== null) {
+        gateRejection = `cannot enforce ${step.kind} boundary: ${boundarySetupError}`;
+      } else if (step.kind === "human_gate") {
+        const askName = `ask:${step.id}:${attempt}`;
+        const askOptions: Record<string, unknown> = {
+          title: step.title === "" ? step.id : step.title,
+          choices: ["approve", "reject"],
+          data: {
+            playbookId: playbook.id,
+            stepId: step.id,
+            instructions: step.instructions,
+            task,
+          },
+        };
+        let answer: unknown;
+        try {
+          answer = yield* yieldEffect<unknown>(askFn(askName, askOptions));
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : String(error);
+          gateRejection = `human gate failed for ${step.id}: ${reason}`;
+        }
+        if (gateRejection === null) {
+          const answerRecord = isRecord(answer) ? answer : {};
+          const choice = typeof answerRecord.choice === "string" ? answerRecord.choice : undefined;
+          const reason = typeof answerRecord.reason === "string" ? answerRecord.reason : "";
+          if (choice === "approve") {
+            envelope = {
+              status: "PASS",
+              summary: reason === "" ? "human approved" : reason,
+              artifacts: { choice, reason },
+              findings: [],
+            };
+          } else if (choice === "reject") {
+            envelope = {
+              status: "FAIL",
+              summary: reason === "" ? "human rejected" : reason,
+              artifacts: { choice, reason },
+              findings: [],
+            };
+          } else {
+            gateRejection = `human gate returned no valid choice for ${step.id}`;
+          }
+        }
+      } else {
+        let agentResponse: unknown = undefined;
+        let agentFailure: string | null = null;
+        const agentName = `agent:${step.id}:${attempt}`;
+        const agentOptions: Record<string, unknown> = {
+          project,
+          brief: formatAgentBrief(request),
+          title: `${playbook.id}: ${step.title}`,
+        };
+        const roleModel = hooks.roleModels?.[step.harnessRole];
+        if (roleModel !== undefined) {
+          agentOptions.model = roleModel;
+        }
+        try {
+          const agentCall =
+            typeof agentFn.try === "function"
+              ? agentFn.try(agentName, agentOptions)
+              : agentFn(agentName, agentOptions);
+          const agentResult = yield* yieldEffect<unknown>(agentCall);
+          if (isRecord(agentResult) && "outcome" in agentResult) {
+            if (agentResult.outcome === "done") {
+              agentResponse = agentResult.value;
+            } else {
+              agentFailure =
+                typeof agentResult.reason === "string" && agentResult.reason !== ""
+                  ? agentResult.reason
+                  : "T3 agent failed";
+            }
+          } else if (agentResult !== undefined && agentResult !== null) {
+            agentResponse = agentResult;
+          }
+        } catch (error) {
+          agentFailure = error instanceof Error ? error.message : String(error);
+        }
+
+        if (boundaryBefore !== null) {
+          const after = finishBoundaryStep(cwd, boundaryBefore);
+          if (!after.ok) {
+            gateRejection = `boundary gate failed for ${step.kind} step ${step.id}: ${after.error}`;
+          }
+        }
+        if (gateRejection === null && agentFailure !== null) {
+          gateRejection = `harness error: ${agentFailure}`;
+        }
+        if (gateRejection === null) {
+          if (agentResponse === undefined || agentResponse === null) {
+            gateRejection = "harness returned no response";
+          } else {
+            const validation = validateStepResponse(
+              step,
+              nativeResponseToHarnessResponse(agentResponse),
+            );
+            if (!validation.ok) {
+              gateRejection = validation.error;
+            } else {
+              envelope = validation.envelope;
+            }
+          }
+        }
+      }
+
+      if (
+        gateRejection === null &&
+        envelope !== null &&
+        envelope.status === "PASS" &&
+        step.kind === "shell_verify"
+      ) {
+        const prepared = prepareShellGateCommand(step, envelope);
+        if (!prepared.ok) {
+          gateRejection = prepared.error;
+        } else {
+          const shellPromise = async (): Promise<
+            { ok: true; result: ShellCommandResult } | { ok: false; error: string }
+          > => {
+            try {
+              const result = await runShellCommand(
+                prepared.command,
+                cwd,
+                prepared.gate.timeoutMs,
+              );
+              return { ok: true, result };
+            } catch (error) {
+              return {
+                ok: false,
+                error: error instanceof Error ? error.message : String(error),
+              };
+            }
+          };
+          const shellEffect =
+            effectRuntime.tryPromise !== undefined
+              ? effectRuntime.tryPromise({ try: shellPromise })
+              : effectRuntime.promise?.(shellPromise);
+          const shellOutcome = yield* yieldEffect<
+            { ok: true; result: ShellCommandResult } | { ok: false; error: string }
+          >(shellEffect);
+          if (!shellOutcome.ok) {
+            shellExitCode = null;
+            gateRejection = `shell gate execution failed for ${step.id}: ${shellOutcome.error}`;
+          } else {
+            shellExitCode = shellOutcome.result.exitCode;
+            const evaluation = evaluateShellGateResult(
+              step,
+              prepared.gate,
+              shellOutcome.result,
+            );
+            if (!evaluation.ok) {
+              gateRejection = evaluation.error;
+            }
+          }
+        }
+      }
+
+      if (gateRejection !== null) {
+        const finished = new Date().toISOString();
+        const entry: TraceEntry = {
+          stepId: step.id,
+          title: step.title,
+          kind: step.kind,
+          role: step.harnessRole,
+          attempt,
+          status: "GATE_REJECTED",
+          gateRejection,
+          startedAt: started,
+          finishedAt: finished,
+        };
+        if (shellExitCode !== undefined) {
+          entry.shellExitCode = shellExitCode;
+        }
+        trace.push(entry);
+        hooks.onTrace?.(entry);
+        lastGateRejection = gateRejection;
+        if (step.nextOnFail === null) {
+          return finish({
+            code: "GATE_REJECTED",
+            message: gateRejection,
+            stepId: step.id,
+            gateRejection,
+          });
+        }
+        currentStepId = step.nextOnFail;
+        continue;
+      }
+
+      if (envelope === null) {
+        return finish({
+          code: "GATE_REJECTED",
+          message: "step completed without a validated envelope",
+          stepId: step.id,
+        });
+      }
+
+      const persistedPath = persistStepArtifact(cwd, playbook.id, step.id, envelope);
+      artifacts[step.id] = envelope;
+      previousArtifact = envelope;
+      previousArtifactPath = persistedPath;
+      lastGateRejection = null;
+
+      const finished = new Date().toISOString();
+      const entry: TraceEntry = {
+        stepId: step.id,
+        title: step.title,
+        kind: step.kind,
+        role: step.harnessRole,
+        attempt,
+        status: envelope.status,
+        summary: envelope.summary,
+        envelope,
+        artifactPath: persistedPath,
+        startedAt: started,
+        finishedAt: finished,
+      };
+      if (shellExitCode !== undefined) {
+        entry.shellExitCode = shellExitCode;
+      }
+      trace.push(entry);
+      hooks.onTrace?.(entry);
+
+      if (envelope.status === "FAIL") {
+        if (step.nextOnFail === null) {
+          return finish({
+            code: "STEP_FAILED",
+            message: envelope.summary || `step ${step.id} returned FAIL`,
+            stepId: step.id,
+          });
+        }
+        currentStepId = step.nextOnFail;
+        continue;
+      }
+      if (step.nextOnPass === null) {
+        return finish();
+      }
+      currentStepId = step.nextOnPass;
+    }
+  };
+
+  return effectRuntime.fn(generator as unknown as (...args: unknown[]) => unknown);
+}
+
 function normalizeWorkflowInput(
   input: unknown,
   fallbackCwd: string,
@@ -311,8 +817,11 @@ function buildPayloadSchema(
   }
   if (schema.String !== undefined) {
     const fields: Record<string, unknown> = { task: schema.String };
-    if (includeCwd && schema.optional !== undefined) {
-      fields.cwd = schema.optional(schema.String);
+    if (includeCwd && schema.String !== undefined) {
+      fields.cwd = schema.String;
+      if (schema.optional !== undefined) {
+        fields.project = schema.optional(schema.String);
+      }
     }
     return schema.Struct(fields);
   }
@@ -474,13 +983,22 @@ export function bindToT3Workflow(
     return bound;
   }
 
-  const body = createEffectBody(
-    run,
-    environment.effect ?? {},
-    bindOptions?.cwd ?? hooks.cwd ?? process.cwd(),
-  );
-
   const t3 = environment.t3;
+  const hasExplicitAgentHooks =
+    hooks.launchAgent !== undefined ||
+    hooks.agent !== undefined ||
+    hooks.agentLauncher !== undefined ||
+    hooks.requestHumanApproval !== undefined ||
+    hooks.humanApproval !== undefined ||
+    hooks.humanGate !== undefined ||
+    hooks.approveHuman !== undefined;
+  const fallbackCwd = bindOptions?.cwd ?? hooks.cwd ?? process.cwd();
+  const nativeBody =
+    !hasExplicitAgentHooks && t3 !== undefined && environment.effect !== undefined
+      ? createNativeWorkflowBody(playbook, hooks, bindOptions, t3, environment.effect)
+      : undefined;
+  const body =
+    nativeBody ?? createEffectBody(run, environment.effect ?? {}, fallbackCwd);
   if (t3 !== undefined) {
     if (typeof t3.workflow === "function") {
       const bound = bindThroughFactory(t3.workflow, workflowName, environment.schema, body);
