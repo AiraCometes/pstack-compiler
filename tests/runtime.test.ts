@@ -20,6 +20,7 @@ import {
   type RunPlaybookResult,
 } from "../src/runtime/engine.ts";
 import {
+  bindPstackRouter,
   bindToT3Workflow,
   parsePstackModelSheet,
   parseT3ModelTarget,
@@ -1186,6 +1187,82 @@ describe("runPlaybook runtime boundaries and gates", () => {
         process.env.PSTACK_MODEL_SHEET = previousModelSheet;
       }
     }
+  });
+
+  test("T3-native router delegates to the playbook selected by poteto-mode", async () => {
+    const repo = createRepo();
+    const calls: NativeMarker[] = [];
+    const featurePlaybook = makePlaybook("feature", [
+      makeStep({ id: "implement", kind: "write", harnessRole: "implementer" }),
+    ]);
+    const bugPlaybook = makePlaybook("bug-fix", [
+      makeStep({ id: "fix", kind: "write", harnessRole: "implementer" }),
+    ]);
+    const result = await withPatchedGlobals(
+      {
+        T3: {
+          workflow: (name: unknown, options: unknown, body: unknown) => ({ name, options, body }),
+          agent: Object.assign(
+            (name: string, options: Record<string, unknown>) => {
+              calls.push({ kind: "agent", name, options });
+              return effectToken({ kind: "agent", name, options });
+            },
+            {
+              try: (name: string, options: Record<string, unknown>) => {
+                calls.push({ kind: "agent", name, options });
+                return effectToken({ kind: "agent", name, options });
+              },
+            },
+          ),
+          ask: (name: string, options: Record<string, unknown>) => {
+            calls.push({ kind: "ask", name, options });
+            return effectToken({ kind: "ask", name, options });
+          },
+        },
+        Schema: {
+          String: "String",
+          optional: (schema: unknown) => ({ optional: schema }),
+          Struct: (fields: Record<string, unknown>) => ({ struct: fields }),
+        },
+        Effect: {
+          fn: (body: unknown) => body,
+          tryPromise: (options: unknown) =>
+            effectToken({ kind: "tryPromise", promiseOptions: options }),
+          fail: (error: unknown) => error,
+        },
+      },
+      async () => {
+        const definition = bindPstackRouter([featurePlaybook, bugPlaybook]) as {
+          name: string;
+          body: (input: unknown) => Generator<unknown, unknown, unknown>;
+        };
+        expect(definition.name).toBe("pstack");
+        const generator = definition.body({ task: "route me", project: repo });
+        return (await driveGenerator(generator, (marker) => {
+          if (!isRecordValue(marker)) {
+            throw new Error("unexpected router marker");
+          }
+          const nativeMarker = marker as unknown as NativeMarker;
+          if (nativeMarker.kind === "agent" && nativeMarker.name === "pstack:route") {
+            return {
+              outcome: "done",
+              value: JSON.stringify({ playbook: "feature", reason: "feature work" }),
+            };
+          }
+          if (nativeMarker.kind === "agent") {
+            return { outcome: "done", value: envelopeJson("PASS") };
+          }
+          throw new Error(`unexpected router marker ${nativeMarker.kind}`);
+        })) as RunPlaybookResult;
+      },
+    );
+    expect(result.ok).toBe(true);
+    expect(result.playbookId).toBe("feature");
+    expect(result.trace.map((entry) => entry.stepId)).toEqual(["implement"]);
+    expect(calls.map((call) => call.name)).toEqual(["pstack:route", "agent:implement:1"]);
+    expect(String(calls[0]?.options?.brief)).toContain("feature");
+    expect(String(calls[0]?.options?.brief)).toContain("bug-fix");
+    expect(String(calls[0]?.options?.brief)).toContain("poteto-mode");
   });
 
   test("T3-native workflow still enforces read_only boundary reverts", async () => {

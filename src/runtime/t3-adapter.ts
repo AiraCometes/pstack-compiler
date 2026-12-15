@@ -481,13 +481,13 @@ function formatAgentBrief(request: HarnessRequest): string {
   ].join("\n\n");
 }
 
-function createNativeWorkflowBody(
+function createNativePlaybookGenerator(
   playbook: CompiledPlaybook,
   hooks: T3AdapterHooks,
   bindOptions: BindToT3WorkflowOptions | undefined,
   t3: T3RuntimeGlobal,
   effectRuntime: EffectRuntimeGlobal,
-): unknown {
+): ((payload: unknown) => Generator<unknown, unknown, unknown>) | undefined {
   const agentFn = t3.agent;
   const askFn = t3.ask;
   if (
@@ -913,7 +913,296 @@ function createNativeWorkflowBody(
     }
   };
 
+  return generator;
+}
+
+function createNativeWorkflowBody(
+  playbook: CompiledPlaybook,
+  hooks: T3AdapterHooks,
+  bindOptions: BindToT3WorkflowOptions | undefined,
+  t3: T3RuntimeGlobal,
+  effectRuntime: EffectRuntimeGlobal,
+): unknown {
+  const generator = createNativePlaybookGenerator(
+    playbook,
+    hooks,
+    bindOptions,
+    t3,
+    effectRuntime,
+  );
+  if (generator === undefined || effectRuntime.fn === undefined) {
+    return undefined;
+  }
   return effectRuntime.fn(generator as unknown as (...args: unknown[]) => unknown);
+}
+
+function formatRouterBrief(
+  task: string,
+  cwd: string,
+  playbooks: CompiledPlaybook[],
+): string {
+  const choices = playbooks
+    .map((playbook) => `- ${playbook.id}: ${playbook.triggerDescription}`)
+    .join("\n");
+  return [
+    "You are poteto-mode, the pstack router. Read and follow the installed t3-pstack poteto-mode skill.",
+    "Do not execute the task. Choose exactly one playbook from the list below and return raw JSON only, with no markdown fences:",
+    '{"playbook":"<id>","reason":"<short reason>"}',
+    `Task:\n${task}`,
+    `Workspace:\n${cwd}`,
+    `Available playbooks:\n${choices}`,
+  ].join("\n\n");
+}
+
+function parseRouterReply(
+  value: unknown,
+  playbookIds: Set<string>,
+): { ok: true; playbookId: string; reason: string } | { ok: false; error: string } {
+  let candidate: unknown = value;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    const attempts = [trimmed];
+    const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(trimmed);
+    if (fenced?.[1] !== undefined) {
+      attempts.push(fenced[1].trim());
+    }
+    const objectMatch = /\{[\s\S]*\}/.exec(trimmed);
+    if (objectMatch?.[0] !== undefined) {
+      attempts.push(objectMatch[0]);
+    }
+    for (const attempt of attempts) {
+      try {
+        candidate = JSON.parse(attempt);
+        break;
+      } catch {
+        continue;
+      }
+    }
+    if (typeof candidate === "string" && playbookIds.has(candidate)) {
+      return { ok: true, playbookId: candidate, reason: "" };
+    }
+  }
+  if (!isRecord(candidate)) {
+    return { ok: false, error: "router did not return a JSON object" };
+  }
+  const candidateId =
+    typeof candidate.playbook === "string"
+      ? candidate.playbook
+      : typeof candidate.playbookId === "string"
+        ? candidate.playbookId
+        : typeof candidate.id === "string"
+          ? candidate.id
+          : undefined;
+  if (candidateId === undefined || !playbookIds.has(candidateId)) {
+    return {
+      ok: false,
+      error: `router selected an unknown playbook: ${String(candidateId ?? "(missing)")}`,
+    };
+  }
+  return {
+    ok: true,
+    playbookId: candidateId,
+    reason: typeof candidate.reason === "string" ? candidate.reason : "",
+  };
+}
+
+function nativeFailureResult(playbookId: string, message: string): RunPlaybookResult {
+  return {
+    ok: false,
+    status: "failed",
+    playbookId,
+    finalStepId: null,
+    transitions: 0,
+    trace: [],
+    artifacts: {},
+    error: { code: "INVALID_PLAYBOOK", message },
+    startedAt: new Date().toISOString(),
+    finishedAt: new Date().toISOString(),
+  };
+}
+
+function createNativeRouterWorkflowBody(
+  playbooks: CompiledPlaybook[],
+  hooks: T3AdapterHooks,
+  bindOptions: BindToT3WorkflowOptions | undefined,
+  t3: T3RuntimeGlobal,
+  effectRuntime: EffectRuntimeGlobal,
+): unknown {
+  const agentFn = t3.agent;
+  if (
+    typeof agentFn !== "function" ||
+    effectRuntime.fn === undefined ||
+    (effectRuntime.tryPromise === undefined && effectRuntime.promise === undefined)
+  ) {
+    return undefined;
+  }
+
+  const generator = function* (payload: unknown): Generator<unknown, unknown, unknown> {
+    const payloadRecord = isRecord(payload) ? payload : {};
+    const task = typeof payloadRecord.task === "string" ? payloadRecord.task : "";
+    const projectOption =
+      typeof payloadRecord.project === "string"
+        ? payloadRecord.project
+        : typeof payloadRecord.cwd === "string"
+          ? payloadRecord.cwd
+          : typeof payloadRecord.workspace === "string"
+            ? payloadRecord.workspace
+            : undefined;
+    const cwdCandidate =
+      typeof payloadRecord.cwd === "string"
+        ? payloadRecord.cwd
+        : typeof payloadRecord.workspace === "string"
+          ? payloadRecord.workspace
+          : projectOption !== undefined && path.isAbsolute(projectOption)
+            ? projectOption
+            : (bindOptions?.cwd ?? hooks.cwd);
+    if (cwdCandidate === undefined) {
+      return nativeFailureResult(
+        "pstack",
+        "pstack router requires a filesystem cwd in its payload (or an absolute project path)",
+      );
+    }
+    if (playbooks.length === 0) {
+      return nativeFailureResult("pstack", "pstack router has no compiled playbooks");
+    }
+    const cwd = path.resolve(cwdCandidate);
+    const project = projectOption ?? cwd;
+    const boundary = captureBoundarySnapshot(cwd);
+    if (!boundary.ok) {
+      return nativeFailureResult(
+        "pstack",
+        `cannot enforce routing boundary: ${boundary.error}`,
+      );
+    }
+    const modelSheet = loadPstackModelSheet();
+    const routeModel =
+      hooks.roleModels?.architect ??
+      (modelSheet === null
+        ? undefined
+        : resolvePstackModelTarget(modelSheet, "pstack-router", "architect"));
+    const routeOptions: Record<string, unknown> = {
+      project,
+      title: "pstack: poteto-mode routing",
+      brief: formatRouterBrief(task, cwd, playbooks),
+    };
+    if (routeModel !== undefined) {
+      routeOptions.model = routeModel;
+    }
+    let routeValue: unknown = undefined;
+    let routeError: string | null = null;
+    try {
+      const routeCall =
+        typeof agentFn.try === "function"
+          ? agentFn.try("pstack:route", routeOptions)
+          : agentFn("pstack:route", routeOptions);
+      const routeResult = yield* yieldEffect<unknown>(routeCall);
+      if (isRecord(routeResult) && "outcome" in routeResult) {
+        if (routeResult.outcome === "done") {
+          routeValue = routeResult.value;
+        } else {
+          routeError =
+            typeof routeResult.reason === "string" && routeResult.reason !== ""
+              ? routeResult.reason
+              : "T3 routing agent failed";
+        }
+      } else {
+        routeValue = routeResult;
+      }
+    } catch (error) {
+      routeError = error instanceof Error ? error.message : String(error);
+    }
+    const boundaryAfter = finishBoundaryStep(cwd, boundary.snapshot);
+    if (!boundaryAfter.ok) {
+      return nativeFailureResult(
+        "pstack",
+        `routing boundary violation: ${boundaryAfter.error}`,
+      );
+    }
+    if (routeError !== null) {
+      return nativeFailureResult("pstack", `routing failed: ${routeError}`);
+    }
+    const parsed = parseRouterReply(
+      routeValue,
+      new Set(playbooks.map((playbook) => playbook.id)),
+    );
+    if (!parsed.ok) {
+      return nativeFailureResult("pstack", parsed.error);
+    }
+    const selected = playbooks.find((playbook) => playbook.id === parsed.playbookId);
+    if (selected === undefined) {
+      return nativeFailureResult("pstack", `router selected missing playbook ${parsed.playbookId}`);
+    }
+    const playbookGenerator = createNativePlaybookGenerator(
+      selected,
+      hooks,
+      bindOptions,
+      t3,
+      effectRuntime,
+    );
+    if (playbookGenerator === undefined) {
+      return nativeFailureResult("pstack", "T3 native playbook execution is unavailable");
+    }
+    return yield* playbookGenerator({ task, cwd, project });
+  };
+
+  return effectRuntime.fn(generator as unknown as (...args: unknown[]) => unknown);
+}
+
+export function bindPstackRouter(
+  playbooks: CompiledPlaybook[],
+  options?: BindToT3WorkflowOptions | T3AdapterHooks,
+): unknown {
+  const normalized = normalizeBindOptions(options);
+  const bindOptions = normalized.options;
+  const hooks = normalized.hooks;
+  const workflowName = "pstack";
+  const environment = resolveRuntimeEnvironment();
+  const t3 = environment.t3;
+
+  if (environment.runtime === "none" || t3 === undefined) {
+    return { name: workflowName, version: 1, playbooks };
+  }
+
+  const body =
+    createNativeRouterWorkflowBody(
+      playbooks,
+      hooks,
+      bindOptions,
+      t3,
+      environment.effect ?? {},
+    ) ??
+    (async () =>
+      nativeFailureResult(
+        workflowName,
+        "this T3 runtime does not expose the native agent/ask workflow primitives",
+      ));
+  const payload = buildPayloadSchema(environment.schema, true);
+  if (typeof t3.workflow === "function") {
+    const bound = bindThroughFactory(t3.workflow, workflowName, environment.schema, body);
+    if (bound !== undefined) {
+      return bound;
+    }
+  }
+  if (typeof t3.defineWorkflow === "function") {
+    const bound = bindThroughFactory(
+      t3.defineWorkflow,
+      workflowName,
+      environment.schema,
+      body,
+    );
+    if (bound !== undefined) {
+      return bound;
+    }
+  }
+  return {
+    name: workflowName,
+    version: 1,
+    payload,
+    resumeAfter: ["5 minutes", "20 minutes", "80 minutes"],
+    triggers: [],
+    asks: {},
+    body,
+  };
 }
 
 function normalizeWorkflowInput(

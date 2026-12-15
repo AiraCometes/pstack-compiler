@@ -15,6 +15,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   emitAll,
   MANIFEST_FILE_NAME,
+  ROUTER_FILE_NAME,
   type CompiledPlaybook,
   type ManifestPlaybookEntry,
   type PstackManifest,
@@ -134,6 +135,14 @@ export function readManifest(outDir: string): PstackManifest {
   ) {
     throw new CompilePipelineError(`manifest at ${manifestPath} has an invalid shape`);
   }
+  const entryFile =
+    typeof parsed.entryFile === "string" && parsed.entryFile !== ""
+      ? parsed.entryFile
+      : undefined;
+  const dataFile =
+    typeof parsed.dataFile === "string" && parsed.dataFile !== ""
+      ? parsed.dataFile
+      : undefined;
   const playbooks: ManifestPlaybookEntry[] = parsed.playbooks.map((entry, index) => {
     if (
       !isRecord(entry) ||
@@ -161,39 +170,68 @@ export function readManifest(outDir: string): PstackManifest {
     schemaVersion: parsed.schemaVersion,
     upstreamCommit: parsed.upstreamCommit,
     generatedAt: parsed.generatedAt,
+    ...(entryFile === undefined ? {} : { entryFile }),
+    ...(dataFile === undefined ? {} : { dataFile }),
     playbooks,
   };
 }
 
-async function loadCompiledPlaybook(
+function isCompiledPlaybook(value: unknown): value is CompiledPlaybook {
+  return (
+    isRecord(value) &&
+    typeof value.id === "string" &&
+    typeof value.entryStepId === "string" &&
+    Array.isArray(value.steps)
+  );
+}
+
+async function loadCompiledPlaybooks(
   outDir: string,
-  entry: ManifestPlaybookEntry,
-): Promise<CompiledPlaybook> {
-  const filePath = path.join(path.resolve(outDir), entry.file);
-  if (!existsSync(filePath)) {
-    throw new CompilePipelineError(`compiled workflow file not found: ${filePath}`);
+  manifest: PstackManifest,
+): Promise<CompiledPlaybook[]> {
+  if (manifest.dataFile !== undefined) {
+    const filePath = path.join(path.resolve(outDir), manifest.dataFile);
+    if (!existsSync(filePath)) {
+      throw new CompilePipelineError(`compiled playbook data not found: ${filePath}`);
+    }
+    let loaded: unknown;
+    try {
+      loaded = await import(pathToFileURL(filePath).href);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      throw new CompilePipelineError(`failed to load compiled playbooks ${filePath}: ${reason}`);
+    }
+    const exported = isRecord(loaded) ? loaded.default : undefined;
+    if (Array.isArray(exported) && exported.every(isCompiledPlaybook)) {
+      return exported;
+    }
+    throw new CompilePipelineError(
+      `compiled playbook data ${filePath} did not export a playbook array`,
+    );
   }
-  let loaded: unknown;
-  try {
-    loaded = await import(pathToFileURL(filePath).href);
-  } catch (error) {
-    const reason = error instanceof Error ? error.message : String(error);
-    throw new CompilePipelineError(`failed to load compiled workflow ${filePath}: ${reason}`);
-  }
-  const exported = isRecord(loaded) ? loaded.default : undefined;
-  if (isRecord(exported) && isRecord(exported.playbook)) {
-    const playbook = exported.playbook;
-    if (
-      typeof playbook.id === "string" &&
-      typeof playbook.entryStepId === "string" &&
-      Array.isArray(playbook.steps)
-    ) {
-      return playbook as unknown as CompiledPlaybook;
+  const playbooks: CompiledPlaybook[] = [];
+  for (const entry of manifest.playbooks) {
+    const filePath = path.join(path.resolve(outDir), entry.file);
+    if (!existsSync(filePath)) {
+      throw new CompilePipelineError(`compiled workflow file not found: ${filePath}`);
+    }
+    let loaded: unknown;
+    try {
+      loaded = await import(pathToFileURL(filePath).href);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      throw new CompilePipelineError(`failed to load compiled workflow ${filePath}: ${reason}`);
+    }
+    const exported = isRecord(loaded) ? loaded.default : undefined;
+    if (isRecord(exported) && isCompiledPlaybook(exported.playbook)) {
+      playbooks.push(exported.playbook);
+    } else {
+      throw new CompilePipelineError(
+        `compiled workflow ${filePath} did not export a bound pstack playbook`,
+      );
     }
   }
-  throw new CompilePipelineError(
-    `compiled workflow ${filePath} did not export a bound pstack playbook`,
-  );
+  return playbooks;
 }
 
 function createTempGitRepo(): string {
@@ -303,7 +341,7 @@ function runGeneratedTypecheck(stagingDir: string): void {
       types: ["bun"],
       typeRoots: [path.join(PROJECT_ROOT, "node_modules", "@types")],
     },
-    include: ["./pstack-*.ts"],
+    include: ["./pstack*.ts"],
   };
   writeFileSync(tsconfigPath, `${JSON.stringify(tsconfig, null, 2)}\n`, "utf8");
   const result = spawnSync(process.execPath, [tscBin, "-p", tsconfigPath, "--noEmit"], {
@@ -386,7 +424,9 @@ export async function compilePipeline(
   let deployed = false;
   try {
     for (const [fileName, content] of Object.entries(emitted.files)) {
-      writeFileSync(path.join(stagingDir, fileName), content, "utf8");
+      const destination = path.join(stagingDir, fileName);
+      mkdirSync(path.dirname(destination), { recursive: true });
+      writeFileSync(destination, content, "utf8");
     }
     runGeneratedTypecheck(stagingDir);
     const dryRunReport = await dryRunPlaybooks(emitted.playbooks);
@@ -406,7 +446,7 @@ export async function compilePipeline(
       upstreamCommit: ir.upstreamCommit,
       playbooks: emitted.playbooks.map((playbook) => ({
         id: playbook.id,
-        file: `pstack-${playbook.id.replace(/[^A-Za-z0-9._-]/g, "-")}.ts`,
+        file: ROUTER_FILE_NAME,
         steps: playbook.steps.length,
       })),
       files: Object.keys(emitted.files).sort(),
@@ -434,11 +474,7 @@ export async function syncPipeline(
 export async function dryRunFromOut(outDir: string): Promise<DryRunReport> {
   const outAbs = path.resolve(outDir);
   const manifest = readManifest(outAbs);
-  const playbooks: CompiledPlaybook[] = [];
-  for (const entry of manifest.playbooks) {
-    playbooks.push(await loadCompiledPlaybook(outAbs, entry));
-  }
-  return dryRunPlaybooks(playbooks);
+  return dryRunPlaybooks(await loadCompiledPlaybooks(outAbs, manifest));
 }
 
 export async function runFromOut(options: RunFromOutOptions): Promise<RunPlaybookResult> {
@@ -450,7 +486,13 @@ export async function runFromOut(options: RunFromOutOptions): Promise<RunPlayboo
       `playbook ${options.playbookId} is not present in ${path.join(outAbs, MANIFEST_FILE_NAME)}`,
     );
   }
-  const playbook = await loadCompiledPlaybook(outAbs, entry);
+  const playbooks = await loadCompiledPlaybooks(outAbs, manifest);
+  const playbook = playbooks.find((candidate) => candidate.id === options.playbookId);
+  if (playbook === undefined) {
+    throw new CompilePipelineError(
+      `compiled playbook ${options.playbookId} is missing from ${path.join(outAbs, MANIFEST_FILE_NAME)}`,
+    );
+  }
   const dispatchers: Partial<Record<HarnessRole, HarnessDispatcher>> = {};
   for (const role of HARNESS_ROLE_VALUES) {
     const command = options.commands?.[role];
