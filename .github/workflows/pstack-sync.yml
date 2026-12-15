@@ -62,7 +62,7 @@ jobs:
         shell: bash
         run: |
           UPSTREAM_DIR="upstream"
-          if [ -n "${UPSTREAM_SUBDIR}" ] && [ -d "upstream/${UPSTREAM_SUBDIR}" ]; then
+          if [ -n "${UPSTREAM_SUBDIR}" ] && [ -d "upstream/${UPSTREAM_SUBDIR}/skills" ]; then
             UPSTREAM_DIR="upstream/${UPSTREAM_SUBDIR}"
           elif [ -d "upstream/plugins/pstack/skills" ]; then
             UPSTREAM_DIR="upstream/plugins/pstack"
