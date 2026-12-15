@@ -1,3 +1,5 @@
+import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
 import path from "node:path";
 import {
   HARNESS_ROLE_VALUES,
@@ -65,6 +67,14 @@ export interface T3BindContext {
   capabilities: T3FormatCapabilities;
   hooks: T3AdapterHooks;
 }
+
+export interface T3AgentModelOption {
+  instanceId: string;
+  model: string;
+  options?: Record<string, string>;
+}
+
+export type PstackModelSheet = Map<string, string[]>;
 
 export type T3WorkflowBinder = (context: T3BindContext) => unknown;
 
@@ -142,6 +152,114 @@ interface ResolvedRuntimeEnvironment {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+export function parsePstackModelSheet(content: string): PstackModelSheet {
+  const sheet: PstackModelSheet = new Map();
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line === "" || line.startsWith("#")) {
+      continue;
+    }
+    const separator = line.indexOf(":");
+    if (separator <= 0) {
+      continue;
+    }
+    const rolePart = line.slice(0, separator).trim();
+    const values = line
+      .slice(separator + 1)
+      .split(",")
+      .map((value) => value.trim())
+      .filter((value) => value !== "");
+    if (values.length === 0) {
+      continue;
+    }
+    for (const role of rolePart.split(",")) {
+      const normalized = role.trim().toLowerCase();
+      if (normalized !== "" && normalized !== "session hook") {
+        sheet.set(normalized, values);
+      }
+    }
+  }
+  return sheet;
+}
+
+function modelSheetCandidatePaths(): string[] {
+  const candidates: string[] = [];
+  const explicit = process.env.PSTACK_MODEL_SHEET;
+  if (explicit !== undefined && explicit.trim() !== "") {
+    candidates.push(path.resolve(explicit));
+  }
+  const xdg = process.env.XDG_CONFIG_HOME;
+  if (xdg !== undefined && xdg.trim() !== "") {
+    candidates.push(path.join(xdg, "t3-pstack", "models.md"));
+  }
+  candidates.push(path.join(homedir(), ".config", "t3-pstack", "models.md"));
+  candidates.push(path.join(homedir(), ".t3", "t3-pstack-models.md"));
+  candidates.push(path.join(homedir(), ".claude", "t3-pstack-models.md"));
+  candidates.push(path.join(homedir(), ".codex", "t3-pstack-models.md"));
+  return [...new Set(candidates)];
+}
+
+export function loadPstackModelSheet(): PstackModelSheet | null {
+  for (const candidate of modelSheetCandidatePaths()) {
+    try {
+      if (existsSync(candidate)) {
+        return parsePstackModelSheet(readFileSync(candidate, "utf8"));
+      }
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
+
+export function parseT3ModelTarget(entry: string): T3AgentModelOption | null {
+  const trimmed = entry.trim();
+  if (trimmed === "" || trimmed === "inherit-parent" || trimmed === "auto") {
+    return null;
+  }
+  const slash = trimmed.indexOf("/");
+  if (slash <= 0) {
+    return null;
+  }
+  const instanceId = trimmed.slice(0, slash);
+  const remainder = trimmed.slice(slash + 1).trim();
+  const tokens = remainder.split(/\s+/);
+  const model = tokens.shift();
+  if (model === undefined || model === "") {
+    return null;
+  }
+  const options: Record<string, string> = {};
+  for (const token of tokens) {
+    const equals = token.indexOf("=");
+    if (equals > 0) {
+      options[token.slice(0, equals)] = token.slice(equals + 1);
+    }
+  }
+  const parsed: T3AgentModelOption = { instanceId, model };
+  if (Object.keys(options).length > 0) {
+    parsed.options = options;
+  }
+  return parsed;
+}
+
+export function resolvePstackModelTarget(
+  sheet: PstackModelSheet,
+  playbookId: string,
+  role: HarnessRole,
+): T3AgentModelOption | undefined {
+  const normalizedPlaybook = playbookId.toLowerCase();
+  const reviewRole = role === "reviewer" || role === "verifier";
+  const entries = reviewRole
+    ? (sheet.get("interrogate reviewers") ?? sheet.get("judgment and prose"))
+    : (sheet.get(normalizedPlaybook) ?? sheet.get("judgment and prose"));
+  if (entries === undefined || entries.length === 0) {
+    return undefined;
+  }
+  const index = role === "verifier" && entries.length > 1 ? 1 : 0;
+  const entry = entries[index % entries.length];
+  return entry === undefined ? undefined : (parseT3ModelTarget(entry) ?? undefined);
 }
 
 function isNamespaceRecord(value: unknown): value is Record<string, unknown> {
@@ -420,6 +538,7 @@ function createNativeWorkflowBody(
     }
     const cwd = path.resolve(cwdCandidate);
     const project = projectOption ?? cwd;
+    const modelSheet = loadPstackModelSheet();
     const startedAt = new Date().toISOString();
     const trace: TraceEntry[] = [];
     const artifacts: Record<string, StepEnvelope> = {};
@@ -604,7 +723,11 @@ function createNativeWorkflowBody(
           brief: formatAgentBrief(request),
           title: `${playbook.id}: ${step.title}`,
         };
-        const roleModel = hooks.roleModels?.[step.harnessRole];
+        const roleModel =
+          hooks.roleModels?.[step.harnessRole] ??
+          (modelSheet === null
+            ? undefined
+            : resolvePstackModelTarget(modelSheet, playbook.id, step.harnessRole));
         if (roleModel !== undefined) {
           agentOptions.model = roleModel;
         }

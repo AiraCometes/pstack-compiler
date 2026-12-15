@@ -21,7 +21,10 @@ import {
 } from "../src/runtime/engine.ts";
 import {
   bindToT3Workflow,
+  parsePstackModelSheet,
+  parseT3ModelTarget,
   probeT3FormatCapabilities,
+  resolvePstackModelTarget,
 } from "../src/runtime/t3-adapter.ts";
 import type {
   HarnessRole,
@@ -999,6 +1002,42 @@ describe("runPlaybook runtime boundaries and gates", () => {
     expect(result.trace[0]?.summary).toBe("env ok");
   });
 
+  test("resolves role models from the setup-pstack model sheet", () => {
+    const sheet = parsePstackModelSheet(
+      [
+        "# pstack model configuration (T3)",
+        "# defaults: 3",
+        "feature, refactoring: pi/magpie/opencode-go/deepseek-v4.1-flash thinking=max",
+        "judgment and prose: magpie/claude-opus-5-5 effort=medium",
+        "interrogate reviewers: magpie/claude-opus-5-5 effort=medium, antigravity/gemini-4-neon thought_level=medium",
+        "swarm workers: inherit-parent",
+        "session hook: on",
+      ].join("\n"),
+    );
+    expect(sheet.get("feature")).toHaveLength(1);
+    expect(resolvePstackModelTarget(sheet, "feature", "implementer")).toEqual({
+      instanceId: "pi",
+      model: "magpie/opencode-go/deepseek-v4.1-flash",
+      options: { thinking: "max" },
+    });
+    expect(resolvePstackModelTarget(sheet, "feature", "reviewer")).toEqual({
+      instanceId: "magpie",
+      model: "claude-opus-5-5",
+      options: { effort: "medium" },
+    });
+    expect(resolvePstackModelTarget(sheet, "feature", "verifier")).toEqual({
+      instanceId: "antigravity",
+      model: "gemini-4-neon",
+      options: { thought_level: "medium" },
+    });
+    expect(resolvePstackModelTarget(sheet, "unlisted-playbook", "investigator")).toEqual({
+      instanceId: "magpie",
+      model: "claude-opus-5-5",
+      options: { effort: "medium" },
+    });
+    expect(parseT3ModelTarget("inherit-parent")).toBeNull();
+  });
+
   test("T3-native workflow uses T3 agent and ask from the UI runtime", async () => {
     const repo = createRepo();
     const calls: NativeMarker[] = [];
@@ -1026,7 +1065,22 @@ describe("runPlaybook runtime boundaries and gates", () => {
       }),
       makeStep({ id: "approve", kind: "human_gate", harnessRole: "verifier" }),
     ]);
-
+    const modelSheetDir = mkdtempSync(path.join(tmpdir(), "pstack-model-sheet-"));
+    tempDirs.push(modelSheetDir);
+    const modelSheetPath = path.join(modelSheetDir, "models.md");
+    writeFileSync(
+      modelSheetPath,
+      [
+        "# defaults: 3",
+        "judgment and prose: magpie/claude-opus-5-5 effort=medium",
+        "interrogate reviewers: magpie/claude-opus-5-5 effort=medium, antigravity/gemini-4-neon thought_level=medium",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    const previousModelSheet = process.env.PSTACK_MODEL_SHEET;
+    process.env.PSTACK_MODEL_SHEET = modelSheetPath;
+    try {
     const result = await withPatchedGlobals(
       {
         T3: {
@@ -1114,7 +1168,24 @@ describe("runPlaybook runtime boundaries and gates", () => {
     expect(String(agentCalls[0]?.options?.brief)).toContain("native task");
     expect(String(agentCalls[0]?.options?.brief)).toContain("NATIVE PRINCIPLE CONTENT");
     expect(String(agentCalls[1]?.options?.brief)).toContain("artifacts.proof");
+    expect(agentCalls[0]?.options?.model).toEqual({
+      instanceId: "magpie",
+      model: "claude-opus-5-5",
+      options: { effort: "medium" },
+    });
+    expect(agentCalls[1]?.options?.model).toEqual({
+      instanceId: "antigravity",
+      model: "gemini-4-neon",
+      options: { thought_level: "medium" },
+    });
     expect(askCalls[0]?.options?.choices).toEqual(["approve", "reject"]);
+    } finally {
+      if (previousModelSheet === undefined) {
+        delete process.env.PSTACK_MODEL_SHEET;
+      } else {
+        process.env.PSTACK_MODEL_SHEET = previousModelSheet;
+      }
+    }
   });
 
   test("T3-native workflow still enforces read_only boundary reverts", async () => {
