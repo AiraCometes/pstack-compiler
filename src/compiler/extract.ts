@@ -515,26 +515,89 @@ interface StepClassification {
   kind: StepKind;
   harnessRole: HarnessRole;
   skippable: boolean;
+  shellExpectExit?: "zero" | "non_zero";
 }
 
 function classifyStepText(text: string): StepClassification {
-  const skippable = /\boptional\b|\(optional\)|^optional:/i.test(text);
-  if (/\b(human gate|human approval|ask (the )?user|confirm with|sign[- ]?off|approval)\b/i.test(text)) {
+  const skippable =
+    /\boptional\b|\(optional\)|^optional:|\bskip if\b|\bif applicable\b|\bif not needed\b/i.test(text);
+  const verificationKeyword =
+    /\b(verify|verification|typecheck|type check|run tests|test suite|lint|build|prove it works|prove behavior|display the evidence|show me the evidence)\b/i.test(
+      text,
+    );
+  const reproductionKeyword =
+    /^\s*(reproduce|repro|binary-search the cause|write (?:a |the )?failing test)\b/i.test(text) ||
+    (/\breproduce\b/i.test(text) && !verificationKeyword);
+  if (reproductionKeyword && !verificationKeyword) {
+    return {
+      kind: "shell_verify",
+      harnessRole: "verifier",
+      skippable,
+      shellExpectExit: "non_zero",
+    };
+  }
+  if (
+    /\b(human gate|human approval|owner approval|ask (the )?user|confirm with|sign[- ]?off|hand (it )?back|hand back|let me review|wait for (the )?(user|operator|human)|stop where the human|needs? (a )?person)\b/i.test(
+      text,
+    )
+  ) {
     return { kind: "human_gate", harnessRole: "verifier", skippable };
   }
-  if (/\b(cross[- ]?review|review|crucible|critique|interrogate|verdict)\b/i.test(text)) {
+  if (/\b(cross[- ]?review|review|crucible|critique|interrogate|verdict|triage)\b/i.test(text)) {
     return { kind: "cross_review", harnessRole: "reviewer", skippable };
   }
-  if (/\b(verify|verification|typecheck|type check|run tests|test suite|lint|build|prove it works|check)\b/i.test(text)) {
-    return { kind: "shell_verify", harnessRole: "verifier", skippable };
+  if (verificationKeyword) {
+    return {
+      kind: "shell_verify",
+      harnessRole: "verifier",
+      skippable,
+      shellExpectExit: "zero",
+    };
   }
-  if (/\b(trace|investigate|investigation|read[- ]only|audit|research|explore|gather|inspect)\b/i.test(text)) {
+  if (
+    /\b(trace|investigate|investigation|read[- ]only|audit|research|explore|gather|inspect|diagnos|forensic|understand|locate|reconstruct)\b/i.test(
+      text,
+    )
+  ) {
     return { kind: "read_only", harnessRole: "investigator", skippable };
   }
   if (/\b(architect|design|plan|shape)\b/i.test(text)) {
     return { kind: "write", harnessRole: "architect", skippable };
   }
   return { kind: "write", harnessRole: "implementer", skippable };
+}
+
+interface BulletItem {
+  text: string;
+  line: number;
+}
+
+function extractTopLevelBulletItems(content: string): BulletItem[] {
+  const { body, bodyStartLine } = parseFrontmatter(content);
+  const items: BulletItem[] = [];
+  let fenceChar: string | null = null;
+  const lines = body.split(/\r?\n/);
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index] ?? "";
+    if (fenceChar === null) {
+      const opening = /^\s{0,3}(`{3,}|~{3,})/.exec(line);
+      if (opening !== null) {
+        fenceChar = (opening[1] ?? "`")[0] ?? "`";
+        continue;
+      }
+    } else {
+      const closing = /^\s{0,3}(`{3,}|~{3,})\s*$/.exec(line);
+      if (closing !== null && (closing[1] ?? "")[0] === fenceChar) {
+        fenceChar = null;
+      }
+      continue;
+    }
+    const bullet = /^[-*+]\s+(.+)$/.exec(line);
+    if (bullet !== null) {
+      items.push({ text: (bullet[1] ?? "").trim(), line: index + bodyStartLine });
+    }
+  }
+  return items;
 }
 
 function titleFromText(text: string, fallback: string): string {
@@ -561,11 +624,25 @@ function fallbackStepsForPlaybook(
       : procedureCount > 0
         ? document.numberedItems.slice(0, procedureCount)
         : [];
+  const bulletItems = sourceItems.length === 0 ? extractTopLevelBulletItems(document.content) : [];
 
-  const rawSteps: Array<{ text: string; line: number | null; title: string }> = [];
+  const rawSteps: Array<{
+    text: string;
+    line: number | null;
+    title: string;
+    classificationText?: string;
+  }> = [];
   if (sourceItems.length > 0) {
     for (const item of sourceItems) {
       rawSteps.push({ text: item.text, line: item.line, title: titleFromText(item.text, "Step") });
+    }
+  } else if (bulletItems.length > 0) {
+    for (const item of bulletItems) {
+      rawSteps.push({
+        text: item.text,
+        line: item.line,
+        title: titleFromText(item.text, "Step"),
+      });
     }
   } else {
     const firstHeading = document.headings[0]?.text ?? document.title;
@@ -573,6 +650,7 @@ function fallbackStepsForPlaybook(
       text: document.content.trim() === "" ? firstHeading : document.content,
       line: document.headings[0]?.line ?? null,
       title: firstHeading,
+      classificationText: firstHeading,
     });
   }
 
@@ -583,7 +661,7 @@ function fallbackStepsForPlaybook(
       continue;
     }
     const stepId = `step-${index + 1}`;
-    const classification = classifyStepText(raw.text);
+    const classification = classifyStepText(raw.classificationText ?? raw.text);
     const nextStepId = index + 1 < rawSteps.length ? `step-${index + 2}` : null;
     const step: StepIR = {
       id: stepId,
@@ -600,7 +678,7 @@ function fallbackStepsForPlaybook(
     };
     if (classification.kind === "shell_verify") {
       step.shellGate = {
-        expectExit: "zero",
+        expectExit: classification.shellExpectExit ?? "zero",
         commandField: "command",
         timeoutMs: 120_000,
       };

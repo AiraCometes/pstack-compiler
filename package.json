@@ -4,12 +4,14 @@
   "private": true,
   "type": "module",
   "bin": {
-    "pstack-compiler": "src/cli.ts"
+    "pstack-compiler": "src/cli.ts",
+    "pstack-compiler-mcp": "src/mcp/server.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "bun test",
-    "compile": "bun src/cli.ts compile"
+    "compile": "bun src/cli.ts compile",
+    "mcp": "bun src/mcp/server.ts"
   },
   "dependencies": {
     "zod": "^3.25.76"
