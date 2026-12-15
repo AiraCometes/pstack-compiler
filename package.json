@@ -1,0 +1,21 @@
+{
+  "name": "pstack-compiler",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "pstack-compiler": "src/cli.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "bun test",
+    "compile": "bun src/cli.ts compile"
+  },
+  "dependencies": {
+    "zod": "^3.25.76"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.2.19",
+    "typescript": "^5.8.3"
+  }
+}

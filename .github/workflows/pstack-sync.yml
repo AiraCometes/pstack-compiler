@@ -1,0 +1,105 @@
+name: pstack-sync
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      upstream_repo:
+        description: GitHub repository containing the upstream pstack
+        required: false
+        default: ""
+      upstream_ref:
+        description: Upstream git ref to compile
+        required: false
+        default: ""
+      upstream_subdir:
+        description: Subdirectory inside the upstream checkout
+        required: false
+        default: ""
+      publish:
+        description: Open or update the sync pull request
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    env:
+      UPSTREAM_REPO: ${{ inputs.upstream_repo || vars.PSTACK_UPSTREAM_REPO || 'cursor/plugins' }}
+      UPSTREAM_REF: ${{ inputs.upstream_ref || vars.PSTACK_UPSTREAM_REF || 'main' }}
+      UPSTREAM_SUBDIR: ${{ inputs.upstream_subdir || vars.PSTACK_UPSTREAM_SUBDIR || '' }}
+      OUTPUT_DIR: ${{ vars.PSTACK_OUTPUT_DIR || 'generated-workflows' }}
+      PSTACK_EXTRACTOR: ${{ secrets.PSTACK_EXTRACTOR || '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Checkout upstream pstack
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ env.UPSTREAM_REF }}
+          path: upstream
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - run: bun install --frozen-lockfile
+      - run: bun run typecheck
+      - run: bun test
+
+      - name: Compile upstream workflows
+        shell: bash
+        run: |
+          UPSTREAM_DIR="upstream"
+          if [ -n "${UPSTREAM_SUBDIR}" ]; then
+            UPSTREAM_DIR="upstream/${UPSTREAM_SUBDIR}"
+          elif [ -d "upstream/pstack/skills" ] && [ ! -d "upstream/skills" ]; then
+            UPSTREAM_DIR="upstream/pstack"
+          fi
+          if [ -n "${PSTACK_EXTRACTOR}" ]; then
+            bun src/cli.ts compile --upstream "$UPSTREAM_DIR" --out "$OUTPUT_DIR" --extractor "$PSTACK_EXTRACTOR"
+          else
+            bun src/cli.ts compile --upstream "$UPSTREAM_DIR" --out "$OUTPUT_DIR"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pstack-workflows
+          path: ${{ env.OUTPUT_DIR }}
+
+      - name: Open or update sync pull request
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A "$OUTPUT_DIR"
+          if git diff --cached --quiet; then
+            echo "No compiled workflow changes"
+            exit 0
+          fi
+          BRANCH="pstack/auto-sync"
+          git checkout -B "$BRANCH"
+          git commit -m "chore(pstack): sync compiled workflows"
+          git push --force origin "$BRANCH"
+          EXISTING_PR="$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number')"
+          if [ -z "$EXISTING_PR" ]; then
+            gh pr create \
+              --base "${{ github.event.repository.default_branch }}" \
+              --head "$BRANCH" \
+              --title "chore(pstack): sync compiled workflows" \
+              --body "Automated sync of compiled pstack workflows from ${UPSTREAM_REPO}@${UPSTREAM_REF}."
+          fi
