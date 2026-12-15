@@ -116,30 +116,38 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+function isNamespaceRecord(value: unknown): value is Record<string, unknown> {
+  return (
+    value !== null &&
+    (typeof value === "object" || typeof value === "function") &&
+    !Array.isArray(value)
+  );
+}
+
 function resolveRuntimeEnvironment(): ResolvedRuntimeEnvironment {
   const globalRecord = globalThis as unknown as Record<string, unknown>;
   const upper = globalRecord.T3;
   let runtime: ResolvedRuntimeEnvironment["runtime"] = "none";
   let t3: T3RuntimeGlobal | undefined;
-  if (isRecord(upper)) {
-    t3 = upper as T3RuntimeGlobal;
+  if (isNamespaceRecord(upper)) {
+    t3 = upper as unknown as T3RuntimeGlobal;
     runtime = "T3";
   } else {
     const lower = globalRecord.t3;
-    if (isRecord(lower)) {
-      t3 = lower as T3RuntimeGlobal;
+    if (isNamespaceRecord(lower)) {
+      t3 = lower as unknown as T3RuntimeGlobal;
       runtime = "t3";
     }
   }
-  const schemaCandidate = isRecord(globalRecord.Schema)
-    ? (globalRecord.Schema as SchemaRuntimeGlobal)
-    : t3 !== undefined && isRecord(t3.Schema)
-      ? (t3.Schema as SchemaRuntimeGlobal)
+  const schemaCandidate = isNamespaceRecord(globalRecord.Schema)
+    ? (globalRecord.Schema as unknown as SchemaRuntimeGlobal)
+    : t3 !== undefined && isNamespaceRecord(t3.Schema)
+      ? (t3.Schema as unknown as SchemaRuntimeGlobal)
       : undefined;
-  const effectCandidate = isRecord(globalRecord.Effect)
-    ? (globalRecord.Effect as EffectRuntimeGlobal)
-    : t3 !== undefined && isRecord(t3.Effect)
-      ? (t3.Effect as EffectRuntimeGlobal)
+  const effectCandidate = isNamespaceRecord(globalRecord.Effect)
+    ? (globalRecord.Effect as unknown as EffectRuntimeGlobal)
+    : t3 !== undefined && isNamespaceRecord(t3.Effect)
+      ? (t3.Effect as unknown as EffectRuntimeGlobal)
       : undefined;
   return {
     t3,
@@ -211,6 +219,12 @@ function buildHooksDispatcher(
     ...(options?.env ?? {}),
     ...(hooks.env ?? {}),
   };
+  const mergedEnv: Record<string, string> = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (typeof value === "string") {
+      mergedEnv[key] = value;
+    }
+  }
   const roleDispatchers: Partial<Record<HarnessRole, HarnessDispatcher>> = {};
   for (const role of HARNESS_ROLE_VALUES) {
     const explicit = hooks.dispatchers?.[role];
@@ -222,7 +236,7 @@ function buildHooksDispatcher(
     if (command !== undefined) {
       roleDispatchers[role] = createCliDispatcher(command, {
         timeoutMs: hooks.timeoutMs ?? 600_000,
-        env: hooks.env,
+        env: mergedEnv,
       });
     }
   }
@@ -452,6 +466,9 @@ export function bindToT3Workflow(
           task: runOptions?.task ?? "",
           cwd: runOptions?.cwd ?? bindOptions?.cwd ?? hooks.cwd ?? process.cwd(),
           dispatcher: runOptions?.dispatcher ?? buildHooksDispatcher(hooks, bindOptions),
+          maxTotalTransitions:
+            runOptions?.maxTotalTransitions ?? hooks.maxTotalTransitions,
+          onTrace: runOptions?.onTrace ?? hooks.onTrace,
         }),
     };
     return bound;

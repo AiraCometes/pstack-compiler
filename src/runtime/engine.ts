@@ -1,8 +1,17 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import path from "node:path";
 import {
+  isSafeIdentifier,
   stepEnvelopeSchema,
   type HarnessRole,
   type ShellGate,
@@ -142,6 +151,39 @@ interface ProcessCollection {
   spawnError: string | null;
 }
 
+function killProcessTree(child: ReturnType<typeof spawn>): void {
+  const pid = child.pid;
+  if (pid === undefined) {
+    try {
+      child.kill();
+    } catch {
+      return;
+    }
+    return;
+  }
+  if (process.platform === "win32") {
+    spawnSync("taskkill", ["/pid", String(pid), "/T", "/F"], {
+      windowsHide: true,
+      stdio: "ignore",
+    });
+    try {
+      child.kill();
+    } catch {
+      return;
+    }
+    return;
+  }
+  try {
+    process.kill(-pid, "SIGKILL");
+  } catch {
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      return;
+    }
+  }
+}
+
 function collectProcess(
   argv: string[],
   cwd: string,
@@ -168,6 +210,7 @@ function collectProcess(
         stdio: input === null ? ["ignore", "pipe", "pipe"] : ["pipe", "pipe", "pipe"],
         env: env === undefined ? process.env : { ...process.env, ...env },
         windowsHide: true,
+        detached: process.platform !== "win32",
       });
     } catch (error) {
       resolve({
@@ -196,11 +239,20 @@ function collectProcess(
     }
     const timer = setTimeout(() => {
       timedOut = true;
-      try {
-        child.kill();
-      } catch {
+      killProcessTree(child);
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      if (finished) {
         return;
       }
+      finished = true;
+      resolve({
+        exitCode: null,
+        stdout,
+        stderr,
+        timedOut: true,
+        spawnError: null,
+      });
     }, Math.max(1, timeoutMs));
     child.on("error", (error) => {
       spawnError = error.message;
@@ -422,6 +474,7 @@ interface GitSnapshot {
   entries: Map<string, GitSnapshotEntry>;
   fingerprint: string;
   rawStatus: string;
+  indexContent: Buffer | null;
 }
 
 function isStatePath(filePath: string): boolean {
@@ -461,12 +514,142 @@ function fileHash(content: Buffer | null): string | null {
 
 function readFileBuffer(filePath: string): Buffer | null {
   try {
+    const stats = lstatSync(filePath);
+    if (stats.isSymbolicLink()) {
+      return readlinkBuffer(filePath);
+    }
     if (!existsSync(filePath)) {
       return null;
     }
     return readFileSync(filePath);
   } catch {
     return null;
+  }
+}
+
+function readlinkBuffer(filePath: string): Buffer | null {
+  try {
+    const target = realpathSync(filePath);
+    return readFileSync(target);
+  } catch {
+    return null;
+  }
+}
+
+function gitIndexPath(cwd: string): string | null {
+  const result = git(cwd, ["rev-parse", "--git-path", "index"]);
+  if (result.status !== 0) {
+    return null;
+  }
+  const rawPath = result.stdout.trim();
+  if (rawPath === "") {
+    return null;
+  }
+  return path.isAbsolute(rawPath) ? rawPath : path.resolve(cwd, rawPath);
+}
+
+function readGitIndex(cwd: string): Buffer | null {
+  const indexPath = gitIndexPath(cwd);
+  return indexPath === null ? null : readFileBuffer(indexPath);
+}
+
+function restoreGitIndex(cwd: string, content: Buffer | null): void {
+  const indexPath = gitIndexPath(cwd);
+  if (indexPath === null) {
+    return;
+  }
+  if (content === null) {
+    rmSync(indexPath, { force: true });
+    return;
+  }
+  mkdirSync(path.dirname(indexPath), { recursive: true });
+  writeFileSync(indexPath, content);
+}
+
+function isWithinRoot(rootReal: string, candidateReal: string): boolean {
+  return candidateReal === rootReal || candidateReal.startsWith(`${rootReal}${path.sep}`);
+}
+
+function resolveSafeParent(
+  cwd: string,
+  relativePath: string,
+  createParents: boolean,
+): { target: string; rootReal: string } | null {
+  try {
+    const rootReal = realpathSync(cwd);
+    const segments = relativePath.split("/");
+    if (
+      segments.length === 0 ||
+      segments.some((segment) => segment === "" || segment === "." || segment === "..")
+    ) {
+      return null;
+    }
+    let current = rootReal;
+    for (const segment of segments.slice(0, -1)) {
+      const next = path.join(current, segment);
+      if (existsSync(next)) {
+        const stats = lstatSync(next);
+        if (stats.isSymbolicLink() || !stats.isDirectory()) {
+          return null;
+        }
+        const nextReal = realpathSync(next);
+        if (!isWithinRoot(rootReal, nextReal)) {
+          return null;
+        }
+        current = nextReal;
+        continue;
+      }
+      if (!createParents) {
+        return null;
+      }
+      mkdirSync(next);
+      const nextReal = realpathSync(next);
+      if (!isWithinRoot(rootReal, nextReal)) {
+        return null;
+      }
+      current = nextReal;
+    }
+    const target = path.join(current, segments[segments.length - 1] ?? "");
+    const parentReal = realpathSync(path.dirname(target));
+    if (!isWithinRoot(rootReal, parentReal)) {
+      return null;
+    }
+    return { target, rootReal };
+  } catch {
+    return null;
+  }
+}
+
+function writeFileWithinRoot(cwd: string, relativePath: string, content: Buffer): void {
+  const resolved = resolveSafeParent(cwd, relativePath, true);
+  if (resolved === null) {
+    return;
+  }
+  try {
+    const stats = lstatSync(resolved.target);
+    if (stats.isSymbolicLink() || stats.isDirectory() || stats.isFile()) {
+      rmSync(resolved.target, { recursive: stats.isDirectory(), force: true });
+    }
+    writeFileSync(resolved.target, content);
+  } catch {
+    return;
+  }
+}
+
+function removePathWithinRoot(cwd: string, relativePath: string): void {
+  const resolved = resolveSafeParent(cwd, relativePath, false);
+  if (resolved === null) {
+    return;
+  }
+  try {
+    const stats = lstatSync(resolved.target);
+    if (stats.isSymbolicLink()) {
+      rmSync(resolved.target, { force: true });
+    } else {
+      rmSync(resolved.target, { recursive: true, force: true });
+    }
+  } catch {
+    return;
   }
 }
 
@@ -499,6 +682,34 @@ function readGitSnapshot(cwd: string): { ok: true; snapshot: GitSnapshot } | { o
     });
   }
 
+  const ignoredResult = git(cwd, [
+    "ls-files",
+    "-z",
+    "--others",
+    "--ignored",
+    "--exclude-standard",
+  ]);
+  if (ignoredResult.status === 0) {
+    for (const ignoredPathRaw of ignoredResult.stdout.split("\0")) {
+      if (ignoredPathRaw === "") {
+        continue;
+      }
+      const ignoredPath = ignoredPathRaw.replace(/\\/g, "/");
+      if (isStatePath(ignoredPath) || entries.has(ignoredPath)) {
+        continue;
+      }
+      statusLines.push(`!! ${ignoredPath}`);
+      const absolutePath = path.join(cwd, ...ignoredPath.split("/"));
+      const content = readFileBuffer(absolutePath);
+      entries.set(ignoredPath, {
+        status: "!!",
+        content,
+        hash: fileHash(content),
+      });
+    }
+  }
+
+  const indexContent = readGitIndex(cwd);
   const unstaged = git(cwd, ["diff", "--binary", "--no-color"]);
   const staged = git(cwd, ["diff", "--cached", "--binary", "--no-color"]);
   const fingerprint = createHash("sha256")
@@ -507,6 +718,8 @@ function readGitSnapshot(cwd: string): { ok: true; snapshot: GitSnapshot } | { o
     .update(unstaged.stdout)
     .update("\0")
     .update(staged.stdout)
+    .update("\0")
+    .update(indexContent === null ? "no-index" : createHash("sha256").update(indexContent).digest("hex"))
     .digest("hex");
 
   return {
@@ -515,6 +728,7 @@ function readGitSnapshot(cwd: string): { ok: true; snapshot: GitSnapshot } | { o
       entries,
       fingerprint,
       rawStatus: statusLines.sort().join("\n"),
+      indexContent,
     },
   };
 }
@@ -560,32 +774,27 @@ function revertUnauthorizedChanges(
   before: GitSnapshot,
   changedPaths: string[],
 ): void {
-  const cwdResolved = path.resolve(cwd);
+  restoreGitIndex(cwd, before.indexContent);
   for (const filePath of changedPaths) {
     if (filePath === "(index)") {
       continue;
     }
-    const absolutePath = path.resolve(cwd, ...filePath.split("/"));
-    if (absolutePath !== cwdResolved && !absolutePath.startsWith(`${cwdResolved}${path.sep}`)) {
-      continue;
-    }
-    git(cwd, ["reset", "-q", "--", filePath]);
     const beforeEntry = before.entries.get(filePath);
     if (beforeEntry !== undefined) {
       if (beforeEntry.content !== null) {
-        mkdirSync(path.dirname(absolutePath), { recursive: true });
-        writeFileSync(absolutePath, beforeEntry.content);
+        writeFileWithinRoot(cwd, filePath, beforeEntry.content);
       } else {
-        rmSync(absolutePath, { recursive: true, force: true });
+        removePathWithinRoot(cwd, filePath);
       }
       continue;
     }
     const checkout = git(cwd, ["checkout", "--", filePath]);
     if (checkout.status !== 0) {
-      git(cwd, ["clean", "-fd", "--", filePath]);
-      rmSync(absolutePath, { recursive: true, force: true });
+      git(cwd, ["clean", "-fdx", "--", filePath]);
+      removePathWithinRoot(cwd, filePath);
     }
   }
+  restoreGitIndex(cwd, before.indexContent);
 }
 
 function validateEnvelopeResponse(
@@ -704,6 +913,22 @@ export async function runPlaybook(options: RunPlaybookOptions): Promise<RunPlayb
     }
     return result;
   };
+
+  if (!isSafeIdentifier(playbook.id)) {
+    return finish({
+      code: "INVALID_PLAYBOOK",
+      message: `playbook id ${JSON.stringify(playbook.id)} is not path-safe`,
+    });
+  }
+  for (const step of playbook.steps) {
+    if (!isSafeIdentifier(step.id)) {
+      return finish({
+        code: "INVALID_PLAYBOOK",
+        message: `step id ${JSON.stringify(step.id)} in playbook ${playbook.id} is not path-safe`,
+        stepId: step.id,
+      });
+    }
+  }
 
   if (stepById.size === 0) {
     return finish({
@@ -847,15 +1072,24 @@ export async function runPlaybook(options: RunPlaybookOptions): Promise<RunPlayb
               if (typeof commandValue !== "string" || commandValue.trim() === "") {
                 gateRejection = `shell_verify step ${step.id} requires artifacts.${gate.commandField} as a command string`;
               } else {
-                const shellResult = await shellRunner(commandValue, cwd, gate.timeoutMs);
-                shellExitCode = shellResult.exitCode;
-                const passed =
-                  !shellResult.timedOut &&
-                  (gate.expectExit === "zero"
-                    ? shellResult.exitCode === 0
-                    : shellResult.exitCode !== null && shellResult.exitCode !== 0);
-                if (!passed) {
-                  gateRejection = `shell gate failed for ${step.id}: expectExit=${gate.expectExit}, exitCode=${String(shellResult.exitCode)}${shellResult.timedOut ? ", timed out" : ""}`;
+                let shellResult: ShellCommandResult | null = null;
+                try {
+                  shellResult = await shellRunner(commandValue, cwd, gate.timeoutMs);
+                } catch (error) {
+                  shellExitCode = null;
+                  const reason = error instanceof Error ? error.message : String(error);
+                  gateRejection = `shell gate execution failed for ${step.id}: ${reason}`;
+                }
+                if (shellResult !== null) {
+                  shellExitCode = shellResult.exitCode;
+                  const passed =
+                    !shellResult.timedOut &&
+                    (gate.expectExit === "zero"
+                      ? shellResult.exitCode === 0
+                      : shellResult.exitCode !== null && shellResult.exitCode !== 0);
+                  if (!passed) {
+                    gateRejection = `shell gate failed for ${step.id}: expectExit=${gate.expectExit}, exitCode=${String(shellResult.exitCode)}${shellResult.timedOut ? ", timed out" : ""}`;
+                  }
                 }
               }
             }

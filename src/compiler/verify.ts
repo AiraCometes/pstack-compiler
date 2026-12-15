@@ -1,4 +1,4 @@
-import type { PstackIR, PlaybookIR, StepIR } from "../ir/schema.ts";
+import { isSafeIdentifier, type PstackIR, type PlaybookIR, type StepIR } from "../ir/schema.ts";
 import type { UpstreamInventory, UpstreamPlaybook } from "../parser/markdown.ts";
 
 export const VERIFICATION_ERROR_CODES = [
@@ -6,6 +6,7 @@ export const VERIFICATION_ERROR_CODES = [
   "MISSING_PLAYBOOK",
   "DIGEST_MISMATCH",
   "STEP_OMISSION_SUSPECTED",
+  "UNSAFE_ID",
   "DUPLICATE_STEP_ID",
   "INVALID_ENTRY_STEP",
   "UNKNOWN_PRINCIPLE",
@@ -70,6 +71,15 @@ function verifyStepGraph(
   const reportedDuplicates = new Set<string>();
 
   for (const step of playbook.steps) {
+    if (!isSafeIdentifier(step.id)) {
+      errors.push(
+        verificationError(
+          "UNSAFE_ID",
+          `playbook ${playbook.id} step id ${JSON.stringify(step.id)} is not path-safe`,
+          { playbookId: playbook.id, stepId: step.id },
+        ),
+      );
+    }
     if (stepIds.has(step.id)) {
       if (!reportedDuplicates.has(step.id)) {
         reportedDuplicates.add(step.id);
@@ -258,6 +268,15 @@ export function verifyIR(ir: PstackIR, inventory: UpstreamInventory): Verificati
   const definedPrinciples = new Set(ir.principles.map((principle) => principle.id));
 
   for (const playbook of ir.playbooks) {
+    if (!isSafeIdentifier(playbook.id)) {
+      errors.push(
+        verificationError(
+          "UNSAFE_ID",
+          `playbook id ${JSON.stringify(playbook.id)} is not path-safe`,
+          { playbookId: playbook.id },
+        ),
+      );
+    }
     const upstream = upstreamPlaybooks.get(playbook.id);
     if (upstream === undefined) {
       errors.push(

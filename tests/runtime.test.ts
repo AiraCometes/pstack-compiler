@@ -1,11 +1,20 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  lstatSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { CompiledPlaybook, CompiledStep, LinkedPrinciple } from "../src/codegen/emit.ts";
 import {
   runPlaybook,
+  runShellCommand,
   type HarnessRequest,
   type HarnessResponse,
   type RunPlaybookResult,
@@ -718,5 +727,251 @@ describe("runPlaybook runtime boundaries and gates", () => {
     expect(capabilities.hasEffectFn).toBe(true);
     expect(capabilities.hasEffectTryPromise).toBe(true);
     expect(capabilities.hasSchemaStruct).toBe(true);
+  });
+
+  test("probeT3FormatCapabilities recognizes callable namespace globals", async () => {
+    const callableT3 = Object.assign(function t3Namespace() {}, {
+      workflow: () => ({}),
+    });
+    const capabilities = await withPatchedGlobals(
+      { T3: callableT3 },
+      () => probeT3FormatCapabilities(),
+    );
+    expect(capabilities.runtime).toBe("T3");
+    expect(capabilities.hasWorkflowFunction).toBe(true);
+  });
+
+  test("read_only reverts ignored file changes with GATE_REJECTED", async () => {
+    const repo = createRepo();
+    writeFileSync(path.join(repo, ".gitignore"), ".env\n*.log\n", "utf8");
+    runGit(repo, ["add", ".gitignore"]);
+    runGit(repo, ["commit", "-q", "-m", "add ignore rules"]);
+    writeFileSync(path.join(repo, ".env"), "before\n", "utf8");
+    const playbook = makePlaybook("ignored-lock", [
+      makeStep({ id: "inspect", kind: "read_only", harnessRole: "investigator" }),
+    ]);
+    const result = await runPlaybook({
+      playbook,
+      task: "inspect",
+      cwd: repo,
+      dispatchers: {
+        investigator: () => {
+          writeFileSync(path.join(repo, ".env"), "after\n", "utf8");
+          writeFileSync(path.join(repo, "debug.log"), "new\n", "utf8");
+          return envelopeJson("PASS");
+        },
+      },
+    });
+    expect(result.ok).toBe(false);
+    expect(result.error?.code).toBe("GATE_REJECTED");
+    expect(readFileSync(path.join(repo, ".env"), "utf8")).toBe("before\n");
+    expect(existsSync(path.join(repo, "debug.log"))).toBe(false);
+  });
+
+  test("boundary revert replaces symlink without writing outside the repository", async () => {
+    const repo = createRepo();
+    const outsideDir = mkdtempSync(path.join(tmpdir(), "pstack-outside-"));
+    tempDirs.push(outsideDir);
+    const outsidePath = path.join(outsideDir, "target.txt");
+    writeFileSync(outsidePath, "outside\n", "utf8");
+    const probeLink = path.join(repo, ".symlink-probe");
+    try {
+      symlinkSync(outsidePath, probeLink, "file");
+      rmSync(probeLink, { force: true });
+    } catch {
+      return;
+    }
+    const dirtyPath = path.join(repo, "dirty.txt");
+    writeFileSync(dirtyPath, "before\n", "utf8");
+    const playbook = makePlaybook("symlink-lock", [
+      makeStep({ id: "inspect", kind: "read_only", harnessRole: "investigator" }),
+    ]);
+    const result = await runPlaybook({
+      playbook,
+      task: "inspect",
+      cwd: repo,
+      dispatchers: {
+        investigator: () => {
+          rmSync(dirtyPath, { force: true });
+          symlinkSync(outsidePath, dirtyPath, "file");
+          return envelopeJson("PASS");
+        },
+      },
+    });
+    expect(result.ok).toBe(false);
+    expect(result.error?.code).toBe("GATE_REJECTED");
+    expect(readFileSync(outsidePath, "utf8")).toBe("outside\n");
+    expect(lstatSync(dirtyPath).isSymbolicLink()).toBe(false);
+    expect(readFileSync(dirtyPath, "utf8")).toBe("before\n");
+  });
+
+  test("boundary revert restores pre-existing staged index state", async () => {
+    const repo = createRepo();
+    writeFileSync(path.join(repo, "tracked.txt"), "staged\n", "utf8");
+    runGit(repo, ["add", "tracked.txt"]);
+    expect(runGit(repo, ["status", "--porcelain"])).toBe("M  tracked.txt");
+    const playbook = makePlaybook("staged-lock", [
+      makeStep({ id: "inspect", kind: "read_only", harnessRole: "investigator" }),
+    ]);
+    const result = await runPlaybook({
+      playbook,
+      task: "inspect",
+      cwd: repo,
+      dispatchers: {
+        investigator: () => {
+          writeFileSync(path.join(repo, "tracked.txt"), "hacked\n", "utf8");
+          return envelopeJson("PASS");
+        },
+      },
+    });
+    expect(result.ok).toBe(false);
+    expect(result.error?.code).toBe("GATE_REJECTED");
+    expect(readFileSync(path.join(repo, "tracked.txt"), "utf8")).toBe("staged\n");
+    expect(runGit(repo, ["status", "--porcelain"])).toBe("M  tracked.txt");
+  });
+
+  test("shell gate runner errors fail closed as GATE_REJECTED", async () => {
+    const repo = createRepo();
+    const playbook = makePlaybook("shell-throw", [
+      makeStep({
+        id: "verify",
+        kind: "shell_verify",
+        harnessRole: "verifier",
+        shellGate: { expectExit: "zero", commandField: "proof", timeoutMs: 1000 },
+      }),
+    ]);
+    const result = await runPlaybook({
+      playbook,
+      task: "verify",
+      cwd: repo,
+      dispatchers: { verifier: () => passWithCommand("proof", "exit 0") },
+      shellRunner: () => {
+        throw new Error("boom");
+      },
+    });
+    expect(result.ok).toBe(false);
+    expect(result.error?.code).toBe("GATE_REJECTED");
+    expect(result.trace[0]?.status).toBe("GATE_REJECTED");
+    expect(result.trace[0]?.gateRejection).toContain("boom");
+  });
+
+  test("runtime rejects unsafe playbook and step ids before touching the filesystem", async () => {
+    const repo = createRepo();
+    let called = false;
+    const playbook = makePlaybook("../escape", [
+      makeStep({ id: "step-1", kind: "write", harnessRole: "implementer" }),
+    ]);
+    const result = await runPlaybook({
+      playbook,
+      task: "unsafe",
+      cwd: repo,
+      dispatchers: {
+        implementer: () => {
+          called = true;
+          return envelopeJson("PASS");
+        },
+      },
+    });
+    expect(result.ok).toBe(false);
+    expect(result.error?.code).toBe("INVALID_PLAYBOOK");
+    expect(called).toBe(false);
+    expect(existsSync(path.join(repo, "escape"))).toBe(false);
+
+    const playbook2 = makePlaybook("safe", [
+      makeStep({ id: "../escape-step", kind: "write", harnessRole: "implementer" }),
+    ]);
+    const result2 = await runPlaybook({
+      playbook: playbook2,
+      task: "unsafe",
+      cwd: repo,
+      dispatchers: { implementer: () => envelopeJson("PASS") },
+    });
+    expect(result2.ok).toBe(false);
+    expect(result2.error?.code).toBe("INVALID_PLAYBOOK");
+  });
+
+  test("runShellCommand resolves promptly when a command times out", async () => {
+    const command = process.platform === "win32" ? "Start-Sleep -Seconds 5" : "sleep 5 & wait";
+    const started = Date.now();
+    const result = await runShellCommand(command, process.cwd(), 150);
+    expect(result.timedOut).toBe(true);
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
+
+  test("bindToT3Workflow forwards options env to CLI dispatchers", async () => {
+    const repo = createRepo();
+    const scriptDir = mkdtempSync(path.join(tmpdir(), "pstack-env-harness-"));
+    tempDirs.push(scriptDir);
+    const scriptPath = path.join(scriptDir, "harness.mjs");
+    writeFileSync(
+      scriptPath,
+      [
+        'let input = "";',
+        'process.stdin.setEncoding("utf8");',
+        'process.stdin.on("data", (chunk) => { input += chunk; });',
+        'process.stdin.on("end", () => {',
+        '  if (process.env.PSTACK_TEST_ENV !== "yes") {',
+        '    console.error("missing env");',
+        "    process.exit(2);",
+        "  }",
+        "  process.stdout.write(JSON.stringify({",
+        '    status: "PASS", summary: "env ok", artifacts: {}, findings: []',
+        "  }));",
+        "});",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    const quote = (value: string): string => `"${value.replace(/"/g, '\\"')}"`;
+    const command = `${quote(process.execPath)} ${quote(scriptPath)}`;
+    const playbook = makePlaybook("env-check", [
+      makeStep({ id: "write", kind: "write", harnessRole: "implementer" }),
+    ]);
+    const result = await withPatchedGlobals(
+      { T3: undefined, t3: undefined, Schema: undefined, Effect: undefined },
+      async () => {
+        const bound = bindToT3Workflow(playbook, {
+          hooks: {},
+          env: { PSTACK_IMPLEMENTER_CMD: command, PSTACK_TEST_ENV: "yes" },
+        }) as {
+          run(input: { task: string; cwd: string }): Promise<RunPlaybookResult>;
+        };
+        return bound.run({ task: "env", cwd: repo });
+      },
+    );
+    expect(result.ok).toBe(true);
+    expect(result.trace[0]?.summary).toBe("env ok");
+  });
+
+  test("bound execute forwards maxTotalTransitions and onTrace hooks", async () => {
+    const repo = createRepo();
+    const playbook = makePlaybook("execute-guards", [
+      makeStep({
+        id: "s1",
+        kind: "write",
+        harnessRole: "implementer",
+        nextOnPass: "s2",
+      }),
+      makeStep({ id: "s2", kind: "write", harnessRole: "implementer" }),
+    ]);
+    const traced: string[] = [];
+    const result = await withPatchedGlobals(
+      { T3: undefined, t3: undefined, Schema: undefined, Effect: undefined },
+      async () => {
+        const bound = bindToT3Workflow(playbook, {
+          hooks: {
+            maxTotalTransitions: 1,
+            onTrace: (entry) => traced.push(entry.stepId),
+            dispatchers: { implementer: () => envelopeJson("PASS") },
+          },
+        }) as {
+          execute(options?: { task?: string; cwd?: string }): Promise<RunPlaybookResult>;
+        };
+        return bound.execute({ task: "guards", cwd: repo });
+      },
+    );
+    expect(result.ok).toBe(false);
+    expect(result.error?.code).toBe("MAX_TRANSITIONS_EXCEEDED");
+    expect(traced).toEqual(["s1"]);
   });
 });

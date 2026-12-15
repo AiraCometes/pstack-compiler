@@ -342,7 +342,9 @@ function deployAtomically(stagingDir: string, outDir: string): void {
     throw error;
   }
   if (hadExisting) {
-    rmSync(backupDir, { recursive: true, force: true });
+    try {
+      rmSync(backupDir, { recursive: true, force: true });
+    } catch {}
   }
 }
 

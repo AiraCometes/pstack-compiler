@@ -162,12 +162,14 @@ export function emitPlaybookSource(
   }
 
   lines.push(
-    `import type * as PstackAdapter from ${JSON.stringify(reference.specifier)};`,
-    "",
-    `const playbook: PstackAdapter.CompiledPlaybook = ${serialized};`,
+    "type PstackAdapterModule = {",
+    "  bindToT3Workflow: (playbook: unknown) => unknown;",
+    "};",
     "",
     `const adapterUrl = ${JSON.stringify(reference.adapterUrl ?? "")};`,
-    "const pstackAdapter = (await import(adapterUrl)) as typeof PstackAdapter;",
+    "const pstackAdapter = (await import(adapterUrl)) as PstackAdapterModule;",
+    "",
+    `const playbook = ${serialized};`,
     "",
     "export default pstackAdapter.bindToT3Workflow(playbook);",
     "",

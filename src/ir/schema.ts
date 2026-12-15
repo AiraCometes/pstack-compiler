@@ -2,6 +2,12 @@ import { z } from "zod";
 
 export const IR_SCHEMA_VERSION = "1.0";
 
+const SAFE_IDENTIFIER_PATTERN = /^[A-Za-z0-9_][A-Za-z0-9._-]*$/;
+
+export function isSafeIdentifier(value: string): boolean {
+  return value !== "." && value !== ".." && SAFE_IDENTIFIER_PATTERN.test(value);
+}
+
 export const STEP_KIND_VALUES = [
   "read_only",
   "write",

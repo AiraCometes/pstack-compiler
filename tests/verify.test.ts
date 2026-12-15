@@ -154,6 +154,25 @@ describe("verifyIR static verification", () => {
     expect(codesFor(ir, inventory)).toContain("STEP_OMISSION_SUSPECTED");
   });
 
+  test("UNSAFE_ID when playbook or step ids are not path-safe", () => {
+    const inventory = makeInventory();
+    const ir = makeValidIR(inventory);
+    const playbook = ir.playbooks[0];
+    if (playbook === undefined) {
+      throw new Error("missing playbook fixture");
+    }
+    playbook.id = "../escape";
+    expect(codesFor(ir, inventory)).toContain("UNSAFE_ID");
+
+    const ir2 = makeValidIR(inventory);
+    const step = ir2.playbooks[0]?.steps[0];
+    if (step === undefined) {
+      throw new Error("missing step fixture");
+    }
+    step.id = "../escape";
+    expect(codesFor(ir2, inventory)).toContain("UNSAFE_ID");
+  });
+
   test("DUPLICATE_STEP_ID when step ids collide", () => {
     const inventory = makeInventory();
     const ir = makeValidIR(inventory);

@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
   IR_SCHEMA_VERSION,
   pstackIRSchema,
@@ -95,6 +95,39 @@ export function parseCommandLine(command: string): string[] {
   return args;
 }
 
+function killProcessTree(child: ReturnType<typeof spawn>): void {
+  const pid = child.pid;
+  if (pid === undefined) {
+    try {
+      child.kill();
+    } catch {
+      return;
+    }
+    return;
+  }
+  if (process.platform === "win32") {
+    spawnSync("taskkill", ["/pid", String(pid), "/T", "/F"], {
+      windowsHide: true,
+      stdio: "ignore",
+    });
+    try {
+      child.kill();
+    } catch {
+      return;
+    }
+    return;
+  }
+  try {
+    process.kill(-pid, "SIGKILL");
+  } catch {
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      return;
+    }
+  }
+}
+
 async function runExtractorProcess(
   command: string,
   input: string,
@@ -114,6 +147,7 @@ async function runExtractorProcess(
         stdio: "pipe",
         env: env === undefined ? process.env : { ...process.env, ...env },
         windowsHide: true,
+        detached: process.platform !== "win32",
       });
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
@@ -134,11 +168,14 @@ async function runExtractorProcess(
     child.stdin?.end(input);
     const timer = setTimeout(() => {
       timedOut = true;
-      try {
-        child.kill();
-      } catch {
+      killProcessTree(child);
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      if (finished) {
         return;
       }
+      finished = true;
+      resolve({ exitCode: null, stdout, stderr, timedOut: true });
     }, timeoutMs);
     child.on("error", (error) => {
       if (finished) {
