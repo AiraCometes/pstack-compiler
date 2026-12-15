@@ -122,7 +122,7 @@ export interface CliDispatcherOptions {
   env?: Record<string, string> | undefined;
 }
 
-const RESPONSE_CONTRACT =
+export const RESPONSE_CONTRACT =
   'Respond with raw JSON only as a StepEnvelope: {"status":"PASS"|"FAIL"|"SKIP","skipReason"?:string,"summary":string,"artifacts":object,"findings":string[]}';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -464,18 +464,20 @@ function git(cwd: string, args: string[]): GitCommandResult {
   };
 }
 
-interface GitSnapshotEntry {
+export interface GitSnapshotEntry {
   status: string;
   content: Buffer | null;
   hash: string | null;
 }
 
-interface GitSnapshot {
+export interface GitSnapshot {
   entries: Map<string, GitSnapshotEntry>;
   fingerprint: string;
   rawStatus: string;
   indexContent: Buffer | null;
 }
+
+export type BoundarySnapshot = GitSnapshot;
 
 function isStatePath(filePath: string): boolean {
   const normalized = filePath.replace(/\\/g, "/");
@@ -806,6 +808,10 @@ function revertUnauthorizedChanges(
   restoreGitIndex(cwd, before.indexContent);
 }
 
+export type EnvelopeValidationResult =
+  | { ok: true; envelope: StepEnvelope }
+  | { ok: false; error: string };
+
 function validateEnvelopeResponse(
   response: HarnessResponse,
 ): { ok: true; envelope: StepEnvelope } | { ok: false; error: string } {
@@ -846,6 +852,63 @@ function validateEnvelopeResponse(
   return { ok: true, envelope: parsed.data };
 }
 
+export function validateStepResponse(
+  step: CompiledStep,
+  response: HarnessResponse,
+): EnvelopeValidationResult {
+  const parsed = validateEnvelopeResponse(response);
+  if (!parsed.ok) {
+    return parsed;
+  }
+  const envelope = parsed.envelope;
+  if (envelope.status === "SKIP") {
+    if (!step.skippable) {
+      return { ok: false, error: `step ${step.id} is not skippable but returned SKIP` };
+    }
+    if (envelope.skipReason === undefined || envelope.skipReason.trim() === "") {
+      return { ok: false, error: `step ${step.id} returned SKIP without skipReason` };
+    }
+  }
+  return { ok: true, envelope };
+}
+
+export function prepareShellGateCommand(
+  step: CompiledStep,
+  envelope: StepEnvelope,
+): { ok: true; gate: ShellGate; command: string } | { ok: false; error: string } {
+  const gate = step.shellGate;
+  if (gate === undefined) {
+    return { ok: false, error: `shell_verify step ${step.id} has no shellGate` };
+  }
+  const commandValue = envelope.artifacts[gate.commandField];
+  if (typeof commandValue !== "string" || commandValue.trim() === "") {
+    return {
+      ok: false,
+      error: `shell_verify step ${step.id} requires artifacts.${gate.commandField} as a command string`,
+    };
+  }
+  return { ok: true, gate, command: commandValue };
+}
+
+export function evaluateShellGateResult(
+  step: CompiledStep,
+  gate: ShellGate,
+  result: ShellCommandResult,
+): { ok: true } | { ok: false; error: string } {
+  const passed =
+    !result.timedOut &&
+    (gate.expectExit === "zero"
+      ? result.exitCode === 0
+      : result.exitCode !== null && result.exitCode !== 0);
+  if (passed) {
+    return { ok: true };
+  }
+  return {
+    ok: false,
+    error: `shell gate failed for ${step.id}: expectExit=${gate.expectExit}, exitCode=${String(result.exitCode)}${result.timedOut ? ", timed out" : ""}`,
+  };
+}
+
 function resolveRoleDispatcher(
   options: RunPlaybookOptions,
   role: HarnessRole,
@@ -877,6 +940,39 @@ function stepStatePath(cwd: string, playbookId: string, stepId: string): string 
 function writeArtifact(filePath: string, envelope: StepEnvelope): void {
   mkdirSync(path.dirname(filePath), { recursive: true });
   writeFileSync(filePath, `${JSON.stringify(envelope, null, 2)}\n`, "utf8");
+}
+
+export function captureBoundarySnapshot(
+  cwd: string,
+): { ok: true; snapshot: BoundarySnapshot } | { ok: false; error: string } {
+  return readGitSnapshot(cwd);
+}
+
+export function finishBoundaryStep(
+  cwd: string,
+  before: BoundarySnapshot,
+): { ok: true } | { ok: false; error: string } {
+  const afterResult = readGitSnapshot(cwd);
+  if (!afterResult.ok) {
+    return { ok: false, error: `cannot verify boundary after step: ${afterResult.error}` };
+  }
+  const changed = changedPathsBetween(before, afterResult.snapshot);
+  if (changed.length === 0) {
+    return { ok: true };
+  }
+  revertUnauthorizedChanges(cwd, before, changed);
+  return { ok: false, error: `unauthorized working tree change: ${changed.join(", ")}` };
+}
+
+export function persistStepArtifact(
+  cwd: string,
+  playbookId: string,
+  stepId: string,
+  envelope: StepEnvelope,
+): string {
+  const statePath = stepStatePath(cwd, playbookId, stepId);
+  writeArtifact(statePath, envelope);
+  return statePath;
 }
 
 export async function runPlaybook(options: RunPlaybookOptions): Promise<RunPlaybookResult> {
@@ -1060,45 +1156,33 @@ export async function runPlaybook(options: RunPlaybookOptions): Promise<RunPlayb
       }
 
       if (gateRejection === null && response !== undefined) {
-        const validation = validateEnvelopeResponse(response);
+        const validation = validateStepResponse(step, response);
         if (!validation.ok) {
           gateRejection = validation.error;
         } else {
           envelope = validation.envelope;
-          if (envelope.status === "SKIP") {
-            if (!step.skippable) {
-              gateRejection = `step ${step.id} is not skippable but returned SKIP`;
-            } else if (envelope.skipReason === undefined || envelope.skipReason.trim() === "") {
-              gateRejection = `step ${step.id} returned SKIP without skipReason`;
-            }
-          }
-          if (gateRejection === null && envelope.status === "PASS" && step.kind === "shell_verify") {
-            const gate = step.shellGate;
-            if (gate === undefined) {
-              gateRejection = `shell_verify step ${step.id} has no shellGate`;
+          if (envelope.status === "PASS" && step.kind === "shell_verify") {
+            const prepared = prepareShellGateCommand(step, envelope);
+            if (!prepared.ok) {
+              gateRejection = prepared.error;
             } else {
-              const commandValue = envelope.artifacts[gate.commandField];
-              if (typeof commandValue !== "string" || commandValue.trim() === "") {
-                gateRejection = `shell_verify step ${step.id} requires artifacts.${gate.commandField} as a command string`;
-              } else {
-                let shellResult: ShellCommandResult | null = null;
-                try {
-                  shellResult = await shellRunner(commandValue, cwd, gate.timeoutMs);
-                } catch (error) {
-                  shellExitCode = null;
-                  const reason = error instanceof Error ? error.message : String(error);
-                  gateRejection = `shell gate execution failed for ${step.id}: ${reason}`;
-                }
-                if (shellResult !== null) {
-                  shellExitCode = shellResult.exitCode;
-                  const passed =
-                    !shellResult.timedOut &&
-                    (gate.expectExit === "zero"
-                      ? shellResult.exitCode === 0
-                      : shellResult.exitCode !== null && shellResult.exitCode !== 0);
-                  if (!passed) {
-                    gateRejection = `shell gate failed for ${step.id}: expectExit=${gate.expectExit}, exitCode=${String(shellResult.exitCode)}${shellResult.timedOut ? ", timed out" : ""}`;
-                  }
+              let shellResult: ShellCommandResult | null = null;
+              try {
+                shellResult = await shellRunner(
+                  prepared.command,
+                  cwd,
+                  prepared.gate.timeoutMs,
+                );
+              } catch (error) {
+                shellExitCode = null;
+                const reason = error instanceof Error ? error.message : String(error);
+                gateRejection = `shell gate execution failed for ${step.id}: ${reason}`;
+              }
+              if (shellResult !== null) {
+                shellExitCode = shellResult.exitCode;
+                const evaluation = evaluateShellGateResult(step, prepared.gate, shellResult);
+                if (!evaluation.ok) {
+                  gateRejection = evaluation.error;
                 }
               }
             }

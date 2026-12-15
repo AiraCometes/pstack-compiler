@@ -190,15 +190,19 @@ describe("pstack-compiler pipeline", () => {
     expect(summary.playbooks.map((playbook) => playbook.id)).toEqual(["feature"]);
     expect(existsSync(path.join(outDir, "old.txt"))).toBe(false);
 
-    const generatedPath = path.join(outDir, "pstack-feature.ts");
+    const routerPath = path.join(outDir, "pstack.ts");
+    const dataPath = path.join(outDir, "pstack-internal", "playbooks.ts");
     const manifestPath = path.join(outDir, "pstack-manifest.json");
-    expect(existsSync(generatedPath)).toBe(true);
+    expect(existsSync(routerPath)).toBe(true);
+    expect(existsSync(dataPath)).toBe(true);
     expect(existsSync(manifestPath)).toBe(true);
+    expect(existsSync(path.join(outDir, "pstack-feature.ts"))).toBe(false);
 
-    const generatedSource = readFileSync(generatedPath, "utf8");
+    const routerSource = readFileSync(routerPath, "utf8");
+    expect(routerSource).toContain("bindPstackRouter");
+    const generatedSource = readFileSync(dataPath, "utf8");
     expect(generatedSource).toContain("PROVE_IT_STATIC_SENTINEL");
     expect(generatedSource).toContain("MODEL_DOMAIN_STATIC_SENTINEL");
-    expect(generatedSource).toContain("bindToT3Workflow");
     expect(generatedSource).not.toContain("readFileSync");
 
     const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as PstackManifest;
