@@ -1,5 +1,15 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -37,6 +47,7 @@ interface StoredBoundaryEntry {
   status: string;
   contentBase64: string | null;
   hash: string | null;
+  mode: number | null;
 }
 
 interface StoredBoundarySnapshot {
@@ -49,6 +60,7 @@ interface StoredBoundarySnapshot {
 interface StoredRunState {
   runId: string;
   playbookId: string;
+  playbook: CompiledPlaybook;
   task: string;
   cwd: string;
   status: "active" | "passed" | "failed";
@@ -91,6 +103,7 @@ function serializeBoundary(snapshot: BoundarySnapshot): StoredBoundarySnapshot {
       status: entry.status,
       contentBase64: entry.content === null ? null : entry.content.toString("base64"),
       hash: entry.hash,
+      mode: entry.mode,
     });
   }
   return {
@@ -103,12 +116,16 @@ function serializeBoundary(snapshot: BoundarySnapshot): StoredBoundarySnapshot {
 }
 
 function deserializeBoundary(stored: StoredBoundarySnapshot): BoundarySnapshot {
-  const entries = new Map<string, { status: string; content: Buffer | null; hash: string | null }>();
+  const entries = new Map<
+    string,
+    { status: string; content: Buffer | null; hash: string | null; mode: number | null }
+  >();
   for (const entry of stored.entries) {
     entries.set(entry.path, {
       status: entry.status,
       content: entry.contentBase64 === null ? null : Buffer.from(entry.contentBase64, "base64"),
       hash: entry.hash,
+      mode: entry.mode ?? null,
     });
   }
   return {
@@ -260,7 +277,15 @@ export class PstackController {
 
   private saveState(state: StoredRunState): void {
     mkdirSync(this.stateDir(), { recursive: true });
-    writeFileSync(this.stateFile(state.runId), `${JSON.stringify(state, null, 2)}\n`, "utf8");
+    const target = this.stateFile(state.runId);
+    const temporary = `${target}.${process.pid}.${randomUUID()}.tmp`;
+    try {
+      writeFileSync(temporary, `${JSON.stringify(state, null, 2)}\n`, "utf8");
+      renameSync(temporary, target);
+    } catch (error) {
+      rmSync(temporary, { force: true });
+      throw error;
+    }
   }
 
   private loadState(runId: string): StoredRunState | null {
@@ -273,7 +298,7 @@ export class PstackController {
     }
     try {
       const parsed: unknown = JSON.parse(readFileSync(filePath, "utf8"));
-      if (!isRecord(parsed) || parsed.runId !== runId) {
+      if (!isRecord(parsed) || parsed.runId !== runId || !isCompiledPlaybook(parsed.playbook)) {
         return null;
       }
       return parsed as unknown as StoredRunState;
@@ -486,6 +511,7 @@ export class PstackController {
     const state: StoredRunState = {
       runId,
       playbookId: playbook.id,
+      playbook,
       task: input.task,
       cwd,
       status: "active",
@@ -528,6 +554,30 @@ export class PstackController {
     if (typeof input.runId !== "string" || input.runId.trim() === "") {
       return resultError("INVALID_ARGUMENTS", "pstack_submit requires runId");
     }
+    if (!/^[A-Za-z0-9_-]+$/.test(input.runId)) {
+      return resultError("RUN_NOT_FOUND", `pstack run ${input.runId} was not found`);
+    }
+    mkdirSync(this.stateDir(), { recursive: true });
+    const lockPath = path.join(this.stateDir(), `${input.runId}.lock`);
+    let lockFd: number;
+    try {
+      lockFd = openSync(lockPath, "wx");
+    } catch {
+      return resultError("RUN_BUSY", `pstack run ${input.runId} is already being updated`);
+    }
+    try {
+      return await this.submitLocked(input);
+    } finally {
+      try {
+        closeSync(lockFd);
+      } catch {
+        // ignore
+      }
+      rmSync(lockPath, { force: true });
+    }
+  }
+
+  private async submitLocked(input: SubmitInput): Promise<PstackToolResult> {
     const state = this.loadState(input.runId);
     if (state === null) {
       return resultError("RUN_NOT_FOUND", `pstack run ${input.runId} was not found`);
@@ -551,25 +601,16 @@ export class PstackController {
       }
       return result;
     }
-    let playbooks: CompiledPlaybook[];
-    try {
-      playbooks = await this.loadPlaybooks();
-    } catch (error) {
-      return resultError(
-        "PLAYBOOK_DATA_UNAVAILABLE",
-        error instanceof Error ? error.message : String(error),
-      );
-    }
-    const playbook = playbooks.find((candidate) => candidate.id === state.playbookId);
-    if (playbook === undefined) {
-      return resultError(
-        "UNKNOWN_PLAYBOOK",
-        `playbook ${state.playbookId} is no longer present in the compiled playbook set`,
-      );
+    const playbook = state.playbook;
+    if (!isSafeIdentifier(playbook.id)) {
+      return resultError("INVALID_PLAYBOOK", "stored playbook id is not path-safe");
     }
     const step = playbook.steps.find((candidate) => candidate.id === state.currentStepId);
     if (step === undefined) {
       return resultError("INVALID_TRANSITION", `current step ${state.currentStepId} is missing`);
+    }
+    if (!isSafeIdentifier(step.id)) {
+      return resultError("INVALID_PLAYBOOK", "stored step id is not path-safe");
     }
     const attempt = state.attempts[step.id] ?? 1;
     const startedAt = state.currentStepStartedAt ?? new Date().toISOString();
@@ -742,19 +783,13 @@ export class PstackController {
       }
       return result;
     }
-    let playbooks: CompiledPlaybook[];
-    try {
-      playbooks = await this.loadPlaybooks();
-    } catch (error) {
-      return resultError(
-        "PLAYBOOK_DATA_UNAVAILABLE",
-        error instanceof Error ? error.message : String(error),
-      );
-    }
-    const playbook = playbooks.find((candidate) => candidate.id === state.playbookId);
-    const step = playbook?.steps.find((candidate) => candidate.id === state.currentStepId);
-    if (playbook === undefined || step === undefined) {
+    const playbook = state.playbook;
+    const step = playbook.steps.find((candidate) => candidate.id === state.currentStepId);
+    if (step === undefined) {
       return resultError("INVALID_TRANSITION", "current playbook step is missing");
+    }
+    if (!isSafeIdentifier(playbook.id) || !isSafeIdentifier(step.id)) {
+      return resultError("INVALID_PLAYBOOK", "stored playbook or step id is not path-safe");
     }
     const attempt = state.attempts[step.id] ?? 1;
     const artifactPath = stepStatePath(state.cwd, playbook.id, step.id);

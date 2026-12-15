@@ -528,7 +528,7 @@ function classifyStepText(text: string): StepClassification {
   const reproductionKeyword =
     /^\s*(reproduce|repro|binary-search the cause|write (?:a |the )?failing test)\b/i.test(text) ||
     (/\breproduce\b/i.test(text) && !verificationKeyword);
-  if (reproductionKeyword && !verificationKeyword) {
+  if (reproductionKeyword) {
     return {
       kind: "shell_verify",
       harnessRole: "verifier",

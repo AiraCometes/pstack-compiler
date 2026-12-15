@@ -1,3 +1,4 @@
+#!/usr/bin/env bun
 import { createInterface } from "node:readline";
 import { PstackController, type PstackToolResult } from "./controller.ts";
 
@@ -174,9 +175,14 @@ export async function callPstackTool(
   }
 }
 
+export const MCP_SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
+
 export function buildInitializeResult(requestedVersion: unknown): Record<string, unknown> {
+  const requested = typeof requestedVersion === "string" ? requestedVersion : "";
   return {
-    protocolVersion: typeof requestedVersion === "string" ? requestedVersion : "2025-03-26",
+    protocolVersion: MCP_SUPPORTED_PROTOCOL_VERSIONS.includes(requested)
+      ? requested
+      : MCP_SUPPORTED_PROTOCOL_VERSIONS[0],
     capabilities: { tools: { listChanged: false } },
     serverInfo: { name: "pstack-compiler", version: "0.1.0" },
     instructions:

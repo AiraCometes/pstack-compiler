@@ -156,6 +156,10 @@ describe("pstack MCP deterministic controller", () => {
     expect(String(step1.instructions)).toContain("instructions for write");
     const principles = step1.principles as LinkedPrinciple[];
     expect(principles[0]?.content).toBe("PROVE IT WORKS CONTENT");
+    const verifyStep = playbook.steps[1];
+    if (verifyStep !== undefined) {
+      verifyStep.id = "mutated-after-start";
+    }
 
     const submitted1 = await controller.submit({ runId: String(started.runId), envelope: pass() });
     expect(submitted1.done).toBe(false);
@@ -243,6 +247,35 @@ describe("pstack MCP deterministic controller", () => {
   test("shell_verify rejects wrong exit codes and accepts expected exit codes", async () => {
     const repo = createRepo();
     const stateRoot = makeTempDir("pstack-mcp-state-");
+    const notFoundBook = makePlaybook("not-found", [
+      makeStep({
+        id: "repro",
+        kind: "shell_verify",
+        harnessRole: "verifier",
+        shellGate: { expectExit: "non_zero", commandField: "command", timeoutMs: 5000 },
+      }),
+    ]);
+    const notFoundController = new PstackController({
+      playbooks: [notFoundBook],
+      stateRoot,
+      shellRunner: async () => ({ exitCode: 127, stdout: "", stderr: "not found", timedOut: false }),
+    });
+    const notFoundStart = await notFoundController.start({
+      playbook: "not-found",
+      task: "t",
+      cwd: repo,
+    });
+    const notFoundSubmit = await notFoundController.submit({
+      runId: String(notFoundStart.runId),
+      envelope: {
+        status: "PASS",
+        summary: "bad command",
+        artifacts: { command: "definitely-missing" },
+        findings: [],
+      },
+    });
+    expect(notFoundSubmit.ok).toBe(false);
+    expect((notFoundSubmit.error as { code: string }).code).toBe("GATE_REJECTED");
     const playbook = makePlaybook("bug-fix", [
       makeStep({
         id: "repro",
@@ -432,6 +465,15 @@ describe("pstack MCP deterministic controller", () => {
     });
     expect((init as { result: { serverInfo: { name: string } } }).result.serverInfo.name).toBe(
       "pstack-compiler",
+    );
+    const unsupportedInit = await handleMcpMessage(controller, {
+      jsonrpc: "2.0",
+      id: 11,
+      method: "initialize",
+      params: { protocolVersion: "2099-01-01" },
+    });
+    expect((unsupportedInit as { result: { protocolVersion: string } }).result.protocolVersion).toBe(
+      "2025-06-18",
     );
     const list = await handleMcpMessage(controller, {
       jsonrpc: "2.0",
