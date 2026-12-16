@@ -9,6 +9,7 @@ import {
   patchT3SettingsForCodexPlugin,
   PSTACK_SKILL_BLOCK_END,
   PSTACK_SKILL_BLOCK_START,
+  setCodexPstackPluginEnabled,
 } from "../src/integrations/t3-pstack.ts";
 
 describe("t3-pstack skill overlay injection", () => {
@@ -111,6 +112,22 @@ describe("t3-pstack skill overlay injection", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test("enables the Codex plugin in config.toml without disturbing other sections", () => {
+    const source = [
+      '[plugins."t3-pstack@t3-pstack"]',
+      "enabled = false",
+      "",
+      "[marketplaces.t3-pstack]",
+      'source = "local"',
+      "",
+    ].join("\n");
+    const enabled = setCodexPstackPluginEnabled(source, true);
+    expect(enabled).toContain('[plugins."t3-pstack@t3-pstack"]\nenabled = true');
+    expect(enabled).toContain('source = "local"');
+    const appended = setCodexPstackPluginEnabled("model = \"x\"\n", true);
+    expect(appended).toContain('[plugins."t3-pstack@t3-pstack"]\nenabled = true');
   });
 
   test("installer runner exits after the final report even if the installer leaves a handle open", () => {

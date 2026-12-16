@@ -179,6 +179,51 @@ function t3UserSettingsPath(): string {
   return path.join(t3Home, "userdata", "settings.json");
 }
 
+export function setCodexPstackPluginEnabled(content: string, enabled: boolean): string {
+  const eol = content.includes("\r\n") ? "\r\n" : "\n";
+  const lines = content.split(/\r?\n/);
+  const headers = [
+    '[plugins."t3-pstack@t3-pstack"]',
+    "[plugins.'t3-pstack@t3-pstack']",
+  ];
+  const start = lines.findIndex((line) => headers.includes(line.trim()));
+  if (start === -1) {
+    let base = content;
+    if (base.length > 0 && !base.endsWith("\n")) base += eol;
+    if (base.length > 0) base += eol;
+    return `${base}[plugins."t3-pstack@t3-pstack"]${eol}enabled = ${enabled}${eol}`;
+  }
+  for (let index = start + 1; index < lines.length; index += 1) {
+    const trimmed = lines[index]?.trim() ?? "";
+    if (trimmed.startsWith("[")) break;
+    if (/^enabled\s*=/.test(trimmed)) {
+      lines[index] = `enabled = ${enabled}`;
+      return lines.join(eol);
+    }
+  }
+  lines.splice(start + 1, 0, `enabled = ${enabled}`);
+  return lines.join(eol);
+}
+
+function enableCodexPluginForAllHomes(log: ((line: string) => void) | undefined): void {
+  for (const codexHome of codexHomesToReset()) {
+    const configPath = path.join(codexHome, "config.toml");
+    if (!existsSync(configPath)) continue;
+    try {
+      const content = readFileSync(configPath, "utf8");
+      if (!content.includes("t3-pstack")) continue;
+      const updated = setCodexPstackPluginEnabled(content, true);
+      if (updated === content) continue;
+      writeFileSync(configPath, updated, "utf8");
+      log?.(
+        `enabled the Codex t3-pstack plugin in ${configPath} so providers whose launch arguments are rewritten still load it`,
+      );
+    } catch {
+      continue;
+    }
+  }
+}
+
 export function patchT3SettingsForCodexPlugin(settingsPath: string): {
   changed: boolean;
   instances: string[];
@@ -380,6 +425,7 @@ export function updateT3PstackWithOverlay(
         `t3-pstack installer failed with status ${String(installed.status)}: ${installed.stderr.trim() || installed.stdout.trim()}`,
       );
     }
+    enableCodexPluginForAllHomes(options.log);
   }
   return {
     ...synced,
