@@ -1,4 +1,9 @@
 import { describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   injectPstackSkillBlock,
   PSTACK_SKILL_BLOCK_END,
@@ -52,5 +57,36 @@ describe("t3-pstack skill overlay injection", () => {
     const injected = injectPstackSkillBlock("# Custom skill\n\nDo things.\n");
     expect(injected).toContain(PSTACK_SKILL_BLOCK_START);
     expect(injected).toContain("Do things.");
+  });
+
+  test("installer runner exits after the final report even if the installer leaves a handle open", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "pstack-runner-test-"));
+    try {
+      const fakeInstaller = path.join(dir, "fake-installer.mjs");
+      writeFileSync(
+        fakeInstaller,
+        [
+          "console.log('T3 on | setup | ok');",
+          "process.exitCode = 0;",
+          "setInterval(() => {}, 1000);",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      const runnerPath = fileURLToPath(
+        new URL("../src/integrations/t3-pstack-installer-runner.mjs", import.meta.url),
+      );
+      const started = Date.now();
+      const result = spawnSync(process.execPath, [runnerPath, fakeInstaller], {
+        encoding: "utf8",
+        timeout: 5000,
+        windowsHide: true,
+      });
+      expect(result.status).toBe(0);
+      expect(Date.now() - started).toBeLessThan(4000);
+      expect(result.stdout).toContain("T3 on | setup | ok");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
