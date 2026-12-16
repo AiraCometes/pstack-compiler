@@ -1,6 +1,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -468,6 +469,7 @@ export interface GitSnapshotEntry {
   status: string;
   content: Buffer | null;
   hash: string | null;
+  mode: number | null;
 }
 
 export interface GitSnapshot {
@@ -524,6 +526,14 @@ function readFileBuffer(filePath: string): Buffer | null {
       return null;
     }
     return readFileSync(filePath);
+  } catch {
+    return null;
+  }
+}
+
+function readFileMode(filePath: string): number | null {
+  try {
+    return lstatSync(filePath).mode;
   } catch {
     return null;
   }
@@ -622,7 +632,12 @@ function resolveSafeParent(
   }
 }
 
-function writeFileWithinRoot(cwd: string, relativePath: string, content: Buffer): void {
+function writeFileWithinRoot(
+  cwd: string,
+  relativePath: string,
+  content: Buffer,
+  mode?: number | null,
+): void {
   const resolved = resolveSafeParent(cwd, relativePath, true);
   if (resolved === null) {
     return;
@@ -642,6 +657,9 @@ function writeFileWithinRoot(cwd: string, relativePath: string, content: Buffer)
   }
   try {
     writeFileSync(resolved.target, content);
+    if (mode !== undefined && mode !== null) {
+      chmodSync(resolved.target, mode & 0o7777);
+    }
   } catch {
     return;
   }
@@ -690,6 +708,7 @@ function readGitSnapshot(cwd: string): { ok: true; snapshot: GitSnapshot } | { o
       status: parsed.status,
       content,
       hash: fileHash(content),
+      mode: readFileMode(absolutePath),
     });
   }
 
@@ -716,6 +735,7 @@ function readGitSnapshot(cwd: string): { ok: true; snapshot: GitSnapshot } | { o
         status: "!!",
         content,
         hash: fileHash(content),
+        mode: readFileMode(absolutePath),
       });
     }
   }
@@ -751,7 +771,8 @@ function changedPathsBetween(before: GitSnapshot, after: GitSnapshot): string[] 
     if (
       afterEntry === undefined ||
       afterEntry.status !== beforeEntry.status ||
-      afterEntry.hash !== beforeEntry.hash
+      afterEntry.hash !== beforeEntry.hash ||
+      afterEntry.mode !== beforeEntry.mode
     ) {
       changed.add(filePath);
     }
@@ -761,7 +782,8 @@ function changedPathsBetween(before: GitSnapshot, after: GitSnapshot): string[] 
     if (
       beforeEntry === undefined ||
       beforeEntry.status !== afterEntry.status ||
-      beforeEntry.hash !== afterEntry.hash
+      beforeEntry.hash !== afterEntry.hash ||
+      beforeEntry.mode !== afterEntry.mode
     ) {
       changed.add(filePath);
     }
@@ -793,7 +815,7 @@ function revertUnauthorizedChanges(
     const beforeEntry = before.entries.get(filePath);
     if (beforeEntry !== undefined) {
       if (beforeEntry.content !== null) {
-        writeFileWithinRoot(cwd, filePath, beforeEntry.content);
+        writeFileWithinRoot(cwd, filePath, beforeEntry.content, beforeEntry.mode);
       } else {
         removePathWithinRoot(cwd, filePath);
       }
@@ -895,8 +917,18 @@ export function evaluateShellGateResult(
   gate: ShellGate,
   result: ShellCommandResult,
 ): { ok: true } | { ok: false; error: string } {
+  const commandNotFound =
+    !result.timedOut &&
+    result.exitCode !== null &&
+    (result.exitCode === 126 ||
+      result.exitCode === 127 ||
+      (process.platform === "win32" &&
+        /is not recognized as the name of a cmdlet|CommandNotFoundException|The term '.*' is not recognized/i.test(
+          result.stderr,
+        )));
   const passed =
     !result.timedOut &&
+    !commandNotFound &&
     (gate.expectExit === "zero"
       ? result.exitCode === 0
       : result.exitCode !== null && result.exitCode !== 0);
@@ -905,7 +937,9 @@ export function evaluateShellGateResult(
   }
   return {
     ok: false,
-    error: `shell gate failed for ${step.id}: expectExit=${gate.expectExit}, exitCode=${String(result.exitCode)}${result.timedOut ? ", timed out" : ""}`,
+    error: commandNotFound
+      ? `shell gate failed for ${step.id}: command not found or not executable`
+      : `shell gate failed for ${step.id}: expectExit=${gate.expectExit}, exitCode=${String(result.exitCode)}${result.timedOut ? ", timed out" : ""}`,
   };
 }
 
