@@ -12,7 +12,7 @@ Compiles upstream pstack Markdown playbooks into deterministic, statically linke
 - `src/mcp/controller.ts` — deterministic step-state machine used by T3 UI chats
 - `src/mcp/server.ts` — stdio MCP server exposing `pstack_list_playbooks`, `pstack_start`, `pstack_submit`, `pstack_status`
 - `src/runtime/t3-adapter.ts` — T3 Workflow adapter (optional legacy host)
-- `src/cli.ts` — `sync`, `compile`, `dry-run`, `run`
+- `src/cli.ts` — `sync`, `compile`, `dry-run`, `run`, `update-t3pstack`
 
 ## Local setup for T3 Code chat
 
@@ -26,7 +26,7 @@ bun src/cli.ts compile --upstream <t3-pstack-plugin-dir> --out <compiled-dir>
 
 - command: `node` (or an absolute Node/Bun executable)
 - args: `<path-to-repo>/src/mcp/server.ts`
-- env: `PSTACK_COMPILED_DIR=<compiled-dir>`
+- env: `PSTACK_COMPILED_DIR=<compiled-dir>` (suggested: `~/.local/share/pstack-compiler/compiled`)
 - optional env: `PSTACK_STATE_ROOT=<persistent-state-dir>`
 
 3. In a T3 UI chat using `poteto-mode`:

@@ -154,7 +154,7 @@ function resolveCompiledDirs(explicit: string | undefined): string[] {
   if (envDir !== undefined && envDir.trim() !== "") {
     dirs.push(path.resolve(envDir));
   }
-  dirs.push(path.join(homedir(), ".local", "share", "pstack-compiler"));
+  dirs.push(path.join(homedir(), ".local", "share", "pstack-compiler", "compiled"));
   dirs.push(path.join(homedir(), ".t3", "workflows"));
   return [...new Set(dirs)];
 }
