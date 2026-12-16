@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -163,6 +163,87 @@ function installerSourceArg(mirrorDir: string): string {
   return resolved;
 }
 
+const T3_PLUGIN_ENABLE_FLAG = "-c plugins.t3-pstack@t3-pstack.enabled=true";
+const T3_PLUGIN_ENABLE_PATTERN =
+  /(?:^|\s)(?:-c|--config)(?:\s+|=)["']?plugins\."?t3-pstack@t3-pstack"?\.enabled=(true|false)["']?(?=\s|$)/g;
+
+function hasCodexPluginEnabled(args: string): boolean {
+  const matches = [...args.matchAll(T3_PLUGIN_ENABLE_PATTERN)];
+  return matches.at(-1)?.[1] === "true";
+}
+
+function t3UserSettingsPath(): string {
+  const t3Home = process.env.T3CODE_HOME?.trim()
+    ? path.resolve(process.env.T3CODE_HOME.trim())
+    : path.join(homedir(), ".t3");
+  return path.join(t3Home, "userdata", "settings.json");
+}
+
+export function patchT3SettingsForCodexPlugin(settingsPath: string): {
+  changed: boolean;
+  instances: string[];
+} {
+  if (!existsSync(settingsPath)) {
+    return { changed: false, instances: [] };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(settingsPath, "utf8"));
+  } catch {
+    return { changed: false, instances: [] };
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { changed: false, instances: [] };
+  }
+  const root = parsed as { providerInstances?: Record<string, unknown> };
+  const instances = root.providerInstances ?? {};
+  const changedInstances: string[] = [];
+  for (const [id, rawInstance] of Object.entries(instances)) {
+    if (rawInstance === null || typeof rawInstance !== "object" || Array.isArray(rawInstance)) {
+      continue;
+    }
+    const instance = rawInstance as {
+      driver?: unknown;
+      config?: { launchArgs?: unknown; setupMode?: unknown };
+      environment?: Array<{ name?: unknown; value?: unknown; sensitive?: unknown; valueRedacted?: unknown }>;
+    };
+    if (instance.driver !== "codex" || instance.config?.setupMode === "managed") {
+      continue;
+    }
+    const environment = Array.isArray(instance.environment) ? instance.environment : [];
+    const override = [...environment]
+      .reverse()
+      .find((entry) => entry.name === "T3CODE_CODEX_LAUNCH_ARGS");
+    if (override !== undefined) {
+      if (
+        typeof override.value !== "string" ||
+        override.sensitive === true ||
+        override.valueRedacted === true ||
+        hasCodexPluginEnabled(override.value)
+      ) {
+        continue;
+      }
+      override.value = `${override.value.trim()} ${T3_PLUGIN_ENABLE_FLAG}`.trim();
+      changedInstances.push(id);
+      continue;
+    }
+    instance.config ??= {};
+    const current = typeof instance.config.launchArgs === "string" ? instance.config.launchArgs : "";
+    if (hasCodexPluginEnabled(current)) {
+      continue;
+    }
+    instance.config.launchArgs = `${current.trim()} ${T3_PLUGIN_ENABLE_FLAG}`.trim();
+    changedInstances.push(id);
+  }
+  if (changedInstances.length === 0) {
+    return { changed: false, instances: [] };
+  }
+  const temporary = `${settingsPath}.${process.pid}.${Date.now()}.tmp`;
+  writeFileSync(temporary, `${JSON.stringify(root, null, 2)}\n`, "utf8");
+  renameSync(temporary, settingsPath);
+  return { changed: true, instances: changedInstances };
+}
+
 function resolveConfiguredPath(value: string): string {
   if (value.startsWith("~")) {
     return path.resolve(homedir(), value.slice(1).replace(/^[\\/]+/, ""));
@@ -177,10 +258,7 @@ function codexHomesToReset(): string[] {
   if (envHome !== undefined && envHome.trim() !== "") {
     homes.add(resolveConfiguredPath(envHome.trim()));
   }
-  const t3Home = process.env.T3CODE_HOME?.trim()
-    ? path.resolve(process.env.T3CODE_HOME.trim())
-    : path.join(homedir(), ".t3");
-  const settingsPath = path.join(t3Home, "userdata", "settings.json");
+  const settingsPath = t3UserSettingsPath();
   try {
     if (existsSync(settingsPath)) {
       const settings: unknown = JSON.parse(readFileSync(settingsPath, "utf8"));
@@ -280,6 +358,13 @@ export function updateT3PstackWithOverlay(
   let installStdout = "";
   let installStderr = "";
   if (options.install !== false) {
+    options.log?.("preparing T3 Codex provider launch arguments...");
+    const settingsPatch = patchT3SettingsForCodexPlugin(t3UserSettingsPath());
+    if (settingsPatch.changed) {
+      options.log?.(
+        `added the t3-pstack enable flag to T3 Codex launch arguments: ${settingsPatch.instances.join(", ")}`,
+      );
+    }
     options.log?.("preparing Codex marketplace for local overlay source...");
     resetCodexMarketplaceForLocalSource(options.log);
     options.log?.("running upstream t3-pstack installer with --source mirror...");
