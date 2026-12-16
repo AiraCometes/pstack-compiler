@@ -30,6 +30,10 @@ import {
   type VerificationError,
 } from "./compiler/verify.ts";
 import {
+  defaultT3PstackMirrorDir,
+  updateT3PstackWithOverlay,
+} from "./integrations/t3-pstack.ts";
+import {
   HARNESS_ROLE_VALUES,
   type HarnessRole,
   type PstackIR,
@@ -517,7 +521,7 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
   const command = argv[0];
   if (command === undefined || command.startsWith("--")) {
     throw new CompilePipelineError(
-      "usage: pstack-compiler <sync|compile|dry-run|run> --out <dir> ...",
+      "usage: pstack-compiler <sync|compile|dry-run|run|update-t3pstack> --out <dir> ...",
     );
   }
   const flags: Record<string, string> = {};
@@ -538,8 +542,8 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
       flags[withoutPrefix.slice(0, equalsIndex)] = withoutPrefix.slice(equalsIndex + 1);
       continue;
     }
-    if (withoutPrefix === "help") {
-      flags.help = "true";
+    if (withoutPrefix === "help" || withoutPrefix === "no-install") {
+      flags[withoutPrefix] = "true";
       continue;
     }
     const value = argv[index + 1];
@@ -586,7 +590,7 @@ export async function runCli(argv: string[]): Promise<number> {
     const { command, flags } = parsed;
     if (flags.help === "true") {
       console.log(
-        "usage: pstack-compiler <sync|compile|dry-run|run> --out <dir> [options]",
+        "usage: pstack-compiler <sync|compile|dry-run|run|update-t3pstack> --out <dir> [options]",
       );
       return 0;
     }
@@ -632,6 +636,35 @@ export async function runCli(argv: string[]): Promise<number> {
         });
         console.log(JSON.stringify(result, null, 2));
         return result.ok ? 0 : 1;
+      }
+      case "update-t3pstack": {
+        const mirrorDir = flags.mirror ?? defaultT3PstackMirrorDir();
+        const result = updateT3PstackWithOverlay({
+          mirrorDir,
+          upstreamUrl: flags.upstream,
+          install: flags["no-install"] === undefined,
+          log: (line) => console.error(line),
+        });
+        if (result.installStdout.trim() !== "") {
+          console.log(result.installStdout.trim());
+        }
+        if (result.installStderr.trim() !== "") {
+          console.error(result.installStderr.trim());
+        }
+        console.log(
+          JSON.stringify(
+            {
+              ok: true,
+              mirrorDir: result.mirrorDir,
+              commit: result.commit,
+              skillPath: result.skillPath,
+              installed: result.installStatus === 0,
+            },
+            null,
+            2,
+          ),
+        );
+        return 0;
       }
       default:
         throw new CompilePipelineError(`unknown command: ${command}`);

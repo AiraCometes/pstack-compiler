@@ -40,6 +40,18 @@ bun src/cli.ts compile --upstream <t3-pstack-plugin-dir> --out <compiled-dir>
 
 The MCP server deterministically controls everything after `pstack_start` is called. Whether the chat agent calls `pstack_start` instead of executing a selected playbook manually depends on the agent following the MCP tool description/instructions (or a T3/t3-pstack system instruction that mandates it). Without that handoff, chat execution is not under deterministic control.
 
+### Updating t3-pstack while keeping the handoff instruction
+
+Do not edit installed `poteto-mode/SKILL.md` copies: the t3-pstack installer overwrites them on update. Instead run:
+
+```sh
+bun src/cli.ts update-t3pstack
+```
+
+This command keeps a local mirror of `chhoumann/t3-pstack`, syncs it to upstream, injects a marked block into the mirror's `poteto-mode/SKILL.md` (idempotent, removed/reinserted on every update), and runs the upstream t3-pstack installer with `--source <mirror>`. All harnesses therefore receive the patched skill with consistent installer digests. Use `--no-install` to only refresh and patch the local mirror.
+
+For a local mirror source, the installer writes the plugin from the patched mirror rather than from the unmodified upstream checkout, so Claude Code, Codex, Antigravity, and other detected homes stay aligned.
+
 ## MCP tools
 
 - `pstack_list_playbooks` — list compiled playbook ids and trigger descriptions
